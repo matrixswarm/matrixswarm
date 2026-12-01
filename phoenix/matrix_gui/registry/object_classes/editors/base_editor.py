@@ -1,5 +1,5 @@
 from abc import ABCMeta, abstractmethod
-from PyQt6.QtWidgets import QWidget,  QLineEdit, QComboBox, QDialog, QVBoxLayout, QDialogButtonBox
+from PyQt6.QtWidgets import QApplication, QWidget, QLineEdit, QComboBox, QDialog, QVBoxLayout, QDialogButtonBox, QScrollArea
 import uuid, random
 
 class EditorABCMeta(type(QWidget), ABCMeta):
@@ -143,7 +143,10 @@ class BaseEditor(QWidget, metaclass=EditorABCMeta):
 
         # --- Layout ---
         layout = QVBoxLayout(dialog)
-        layout.addWidget(self)
+        scroll = QScrollArea(dialog)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self)
+        layout.addWidget(scroll)
 
         # --- Buttons (Commander Confirm Panel) ---
         buttons = QDialogButtonBox(
@@ -188,6 +191,18 @@ class BaseEditor(QWidget, metaclass=EditorABCMeta):
         """)
 
         layout.addWidget(buttons)
+
+        # Keep Save/Cancel on screen even when an editor's tabs need more
+        # room than a small display provides; the editor itself can scroll.
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            dialog.setMaximumSize(max(480, available.width() - 32),
+                                  max(300, available.height() - 32))
+            hint = self.sizeHint()
+            dialog.resize(min(max(480, hint.width() + 48), dialog.maximumWidth()),
+                          min(hint.height() + buttons.sizeHint().height() + 64,
+                              dialog.maximumHeight()))
 
         # --- Execute and return dialog result ---
         return dialog.exec()

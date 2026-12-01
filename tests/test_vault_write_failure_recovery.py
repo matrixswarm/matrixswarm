@@ -89,7 +89,7 @@ class VaultWriteFailureTests(unittest.TestCase):
         save = Mock(return_value=False)
         observations = []
         def click_ok():
-            dialog = editor.parentWidget()
+            dialog = editor.window()
             dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).click()
             observations.append(dialog.isVisible())
             dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Cancel).click()
@@ -102,7 +102,7 @@ class VaultWriteFailureTests(unittest.TestCase):
         editor = FakeEditor()
         save = Mock(side_effect=[False, True])
         def click_twice():
-            buttons = editor.parentWidget().findChild(QDialogButtonBox)
+            buttons = editor.window().findChild(QDialogButtonBox)
             buttons.button(QDialogButtonBox.StandardButton.Ok).click()
             buttons.button(QDialogButtonBox.StandardButton.Ok).click()
         QTimer.singleShot(0, click_twice)
