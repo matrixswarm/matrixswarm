@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5.1 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5.1
 # Loads workspace JSON into scene, restoring agents + meta
 
 # Commander Edition Workspace Loader — AgentNode Based

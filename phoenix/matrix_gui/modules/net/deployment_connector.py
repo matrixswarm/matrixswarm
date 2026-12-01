@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 from .class_lib.processes.connection_launcher import ConnectionLauncher
 from matrix_gui.core.emit_gui_exception_log import emit_gui_exception_log
 from .entity.adapter.agent_connection_wrapper import AgentConnectionWrapper

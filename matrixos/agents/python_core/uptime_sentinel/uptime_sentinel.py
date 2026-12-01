@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT
 # Uptime Sentinel v3 — full alerting, cooldowns, per-endpoint metadata - formally uptime_pinger
 import sys, os
 

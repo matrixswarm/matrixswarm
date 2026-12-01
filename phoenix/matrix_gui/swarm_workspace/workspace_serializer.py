@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5.1 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5.1
 # Turns scene into workspace JSON
 from pathlib import Path
 import json

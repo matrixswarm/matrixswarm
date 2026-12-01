@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 import uuid, time
 from PyQt6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QComboBox, QTextEdit, QMessageBox
@@ -36,7 +36,11 @@ class OracleConfigPanel(PhoenixPanelInterface):
         model_row = QHBoxLayout()
         model_row.addWidget(QLabel("Model:"))
         self.model_combo = QComboBox()
-        self.model_combo.addItems(["gpt-4o", "gpt-4-turbo", "gpt-3.5-turbo", "custom"])
+        self.model_combo.setEditable(True)
+        self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.model_combo.addItems(["gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-astra", "gpt-4o"])
+        self.model_combo.setCurrentIndex(-1)
+        self.model_combo.lineEdit().setPlaceholderText("Leave blank to keep current model, or enter a model ID")
         model_row.addWidget(self.model_combo)
         layout.addLayout(model_row)
 
@@ -89,7 +93,7 @@ class OracleConfigPanel(PhoenixPanelInterface):
         try:
 
             api_key = self.api_key_edit.text().strip()
-            model = self.model_combo.currentText()
+            model = self.model_combo.currentText().strip()
             response_mode = self.response_combo.currentText()
 
 

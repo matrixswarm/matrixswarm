@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5.1 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5.1
 # Commander Edition — Unified Autoplant Routine
 from .cls_lib.agent.agent_node import AgentNode
 from .agent_item import AgentItem

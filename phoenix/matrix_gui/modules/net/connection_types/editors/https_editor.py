@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 from PyQt6.QtWidgets import QComboBox, QFormLayout, QLineEdit
 from .base_editor import ConnectionEditorInterface
 from matrix_gui.core.class_lib.validation.network.ip_utils import IPUtils

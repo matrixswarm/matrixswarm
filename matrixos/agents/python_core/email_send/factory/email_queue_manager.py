@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT
 # Commander Edition — Email Snake-Tail Queue
 import time, threading
 

@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 from matrix_gui.core.class_lib.packet_delivery.utility.encryption.utility.unwrap_secure_packet import (
     unwrap_secure_packet,
 )

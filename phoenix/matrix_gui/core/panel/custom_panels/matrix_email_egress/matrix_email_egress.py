@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT
 # Commander Edition - Matrix Email Egress Perimeter Panel
 # Analog of the Matrix EMAIL EGRESS perimeter panel
 import json

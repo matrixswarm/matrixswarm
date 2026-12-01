@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 import time, re, html, json
 
 from PyQt6.QtWidgets import QMessageBox, QInputDialog, QComboBox, QListWidget,  QGroupBox, QLabel, QVBoxLayout, QTextEdit, QHBoxLayout, QPushButton

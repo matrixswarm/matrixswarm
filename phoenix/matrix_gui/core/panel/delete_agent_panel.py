@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 import time, copy
 from PyQt6.QtCore import QObject
 from PyQt6.QtWidgets import QDialog

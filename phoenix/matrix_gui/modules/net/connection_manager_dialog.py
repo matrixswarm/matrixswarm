@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals — Phoenix Commander Edition
+# Authored by Daniel F MacDonald and ChatGPT-5
 from PyQt6 import QtWidgets
 from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import (

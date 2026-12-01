@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 import json
 from matrix_gui.core.utils.packet_freshness import packet_is_fresh
 _PACKET_TTL = 314  # seconds for normal transient packets

@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 from matrix_gui.core.emit_gui_exception_log import emit_gui_exception_log
 from matrix_gui.config.boot.globals import get_sessions
 from matrix_gui.core.class_lib.packet_delivery.packet.standard.command.packet import Packet

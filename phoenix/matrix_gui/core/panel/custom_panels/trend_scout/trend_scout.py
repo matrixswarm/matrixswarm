@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 # TREND SCOUT TOPIC FORGE PANEL — DB-backed Ideas → Curate → Fire (via Matrix service routing)
 
 import time

@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 (“The Generals”)
+# Authored by Daniel F MacDonald and ChatGPT-5
 from .base_provider import ConnectionProviderInterface
 
 class CDN(ConnectionProviderInterface):

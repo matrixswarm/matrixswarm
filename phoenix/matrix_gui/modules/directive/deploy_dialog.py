@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald & ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald & ChatGPT-5
 from PyQt6 import QtWidgets, QtCore
 from matrix_gui.modules.railgun.request_identity import request_scope_key
 from matrix_gui.util.exception_diagnostics import log_exception_locations

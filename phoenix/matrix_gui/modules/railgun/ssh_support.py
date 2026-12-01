@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5.1 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5.1
 # Shared SSH Registry and hardened authentication support for Railgun.
 import base64
 from dataclasses import dataclass

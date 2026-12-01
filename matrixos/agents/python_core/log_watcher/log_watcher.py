@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 # ChatGPT-3 Docstrings
 import os, sys, time, json, uuid, importlib, threading
 

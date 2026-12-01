@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5.1 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5.1
 from .deployment_store import DeploymentStore
 from .directive_store import DirectiveStore
 from .connection_store import ConnectionStore

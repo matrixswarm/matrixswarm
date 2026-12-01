@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT
 import sys
 import os
 
@@ -468,8 +468,13 @@ class Agent(BootAgent):
             if oracle_response == "spam":
                 self.memory_vectors[record['fingerprint']] = time.time()
                 self.log("[CONTACT_REFLEX] Message flagged as spam. Not relayed.")
-            else:
+            elif oracle_response == "not_spam":
                 self.forward_clean_message(msg)
+            else:
+                self.log("[CONTACT_REFLEX][WARN] Oracle returned an invalid classification; applying configured fallback.", level="WARNING")
+                if self.enable_fallback_forward:
+                    msg['oracle_status'] = "invalid_response"
+                    self.forward_clean_message(msg)
 
         except Exception as e:
             self.log(f"[CONTACT_REFLEX][ERROR][cmd_oracle_response] {e}")
@@ -545,6 +550,8 @@ class Agent(BootAgent):
 
             if msg.get("oracle_status") == "timeout":
                 payload += "⚠️ Oracle failed to respond. Spam filter skipped.\n"
+            elif msg.get("oracle_status") == "invalid_response":
+                payload += "⚠️ Oracle returned an invalid classification. Spam filter skipped.\n"
 
             self.alert_operator("Contact Inbox", payload)
         except Exception as e:

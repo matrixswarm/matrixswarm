@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 """Unified Phoenix registry explorer and constraint assignment dialog."""
 
 from datetime import datetime

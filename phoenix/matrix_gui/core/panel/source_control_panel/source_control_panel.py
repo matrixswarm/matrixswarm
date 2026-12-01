@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT
 # SourceControlPanel: replace an agent’s source and optionally restart it.
 
 from PyQt6.QtWidgets import (

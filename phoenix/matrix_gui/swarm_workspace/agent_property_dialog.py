@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5.1 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5.1
 # Commander Edition – AgentPropertyDialog rebuilt for AgentNode
 import json
 from PyQt6.QtWidgets import (

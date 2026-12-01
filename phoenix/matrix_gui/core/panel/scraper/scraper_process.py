@@ -1,8 +1,8 @@
-# Authored by Daniel F MacDonald and ChatGPT-5.1 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5.1
 
 # Runs in isolated subprocess — controlled by SessionWindow
 # Sends logs + final results back through pipe
-# Authored by Daniel F MacDonald & ChatGPT-5.1 aka The Generals
+# Authored by Daniel F MacDonald & ChatGPT-5.1
 # Fully Hardened Playwright Scraper – Dual Mode (Headful/Headless)
 # Drop-in replacement for scraper_process.py
 

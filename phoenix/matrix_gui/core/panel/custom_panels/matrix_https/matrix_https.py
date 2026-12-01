@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5.1 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5.1
 # Commander Edition – Matrix HTTPS Perimeter Panel
 # Modeled directly after MatrixHTTPSPanel
 

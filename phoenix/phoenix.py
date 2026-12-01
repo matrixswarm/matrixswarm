@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 """
 Module: Phoenix Cockpit
 
@@ -20,6 +20,11 @@ Attributes:
 
 """
 import sys, time, builtins, inspect, json, pprint
+if sys.platform == "win32":
+    # Windows consoles may use a code page that cannot encode log symbols.
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
 from pathlib import Path
 from matrix_gui.core.utils.qt_platform import configure_qt_platform
 

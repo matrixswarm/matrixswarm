@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT
 """Authenticated manual reader for encrypted MatrixSwarm Discord alerts."""
 
 import base64

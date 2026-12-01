@@ -16,6 +16,9 @@ class Oracle(BaseEditor, ServiceRolesMixin):
 
         # API Key (not shown here by design — can be handled elsewhere)
         self.model = QComboBox()
+        self.model.setEditable(True)
+        self.model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.model.setToolTip("Choose a model or enter an OpenAI model ID.")
         self.model.addItems([
             "gpt-5.6-terra",
             "gpt-5.6-sol",
@@ -68,7 +71,9 @@ class Oracle(BaseEditor, ServiceRolesMixin):
     # =======================================================
     def _save(self):
         try:
-            model = self._saved_choice(self.model, "Model")
+            model = self._saved_choice(self.model, "Model").strip()
+            if not model:
+                raise ValueError("Model: enter a model ID.")
             response_mode = self._saved_choice(self.response_mode, "Response mode")
             temperature = self._saved_number(self.temperature, "Temperature")
             max_input_chars = self._saved_number(self.max_input_chars, "Maximum input characters")

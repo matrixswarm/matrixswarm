@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5.1 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5.1
 # Commander Edition Workspace Manager
 # Gemini, code enhancements: clone workspace feature added 20260114
 import uuid

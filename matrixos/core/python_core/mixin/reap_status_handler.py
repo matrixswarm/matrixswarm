@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT
 import time, os, secrets, copy, re
 from core.python_core.agent_factory.reaper.reaper_factory import make_reaper_node
 from core.python_core.class_lib.packet_delivery.utility.encryption.utility.identity import IdentityObject

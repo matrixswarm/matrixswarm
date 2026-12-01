@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT
 """Read-only website integrity, load, and aggressive-client monitor."""
 
 from __future__ import annotations

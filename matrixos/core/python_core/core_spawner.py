@@ -1,6 +1,6 @@
 """
 Core Spawner for the MatrixSwarm Framework.
-Authored by Daniel F MacDonald and ChatGPT aka The Generals
+Authored by Daniel F MacDonald and ChatGPT
 Gemini, code enhancements and Docstrings
 This module defines the CoreSpawner class, which is the central engine for
 instantiating, managing, and terminating agents within the MatrixSwarm. It handles
