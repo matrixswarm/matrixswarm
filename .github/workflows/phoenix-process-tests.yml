@@ -50,7 +50,7 @@ jobs:
       - name: Verify registry sizing and launcher theme
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -B -m unittest tests.test_registry_editor_screen_size tests.test_phoenix_theme_location
+        run: python -B -m unittest tests.test_registry_editor_screen_size tests.test_phoenix_theme_location tests.test_phoenix_data_location
       - name: Verify Terminal Mode window, access policy and encrypted metadata
         env:
           QT_QPA_PLATFORM: offscreen
