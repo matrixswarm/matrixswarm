@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 """
 Module: Phoenix Cockpit
 
@@ -20,6 +20,11 @@ Attributes:
 
 """
 import sys, time, builtins, inspect, json, pprint
+if sys.platform == "win32":
+    # Windows consoles may use a code page that cannot encode log symbols.
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
 from pathlib import Path
 from matrix_gui.core.utils.qt_platform import configure_qt_platform
 
@@ -1185,6 +1190,17 @@ def _launch(app, splash, main_cls):
     cockpit = main_cls()
     cockpit.show()
 
+
+def load_theme(app):
+    """Load bundled styles independently of the launcher's working directory."""
+    root = Path(__file__).resolve().parent
+    theme = root / "matrix_gui" / "theme"
+    app.setStyleSheet((theme / "icons.qss").read_text(encoding="utf-8"))
+    style = (theme / "hive_theme.qss").read_text(encoding="utf-8")
+    icon = (root / "matrix_gui" / "resources" / "icons" / "drop_down.svg").as_posix()
+    style = style.replace("url(matrix_gui/resources/icons/drop_down.svg)", f'url("{icon}")')
+    app.setStyleSheet(style)
+
 if __name__ == '__main__':
 
     multiprocessing.freeze_support()
@@ -1192,10 +1208,7 @@ if __name__ == '__main__':
 
     # Load Hive stylesheet
     try:
-        with open("matrix_gui/theme/icons.qss", "r", encoding="utf-8") as f:
-            app.setStyleSheet(f.read())
-        with open("matrix_gui/theme/hive_theme.qss", "r", encoding="utf-8") as f:
-            app.setStyleSheet(f.read())
+        load_theme(app)
     except Exception as e:
         print(f"[HIVE/STYLE] Failed to load stylesheet: {e}")
 

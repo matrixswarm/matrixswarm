@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5.1 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5.1
 # Main window for the graph editor
 import json
 import uuid

@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 import os, time, posixpath, stat
 from log_watcher.factory.utility.parse_results import parse_results
 from core.python_core.agent_progress import failure_reason, path_target

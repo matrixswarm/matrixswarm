@@ -6,14 +6,15 @@ from pathlib import Path
 import sys
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'matrixos'))
 sys.path.insert(0, str(ROOT / 'matrixos' / 'agents' / 'python_core'))
 os.environ.setdefault('SITE_ROOT', str(ROOT / 'matrixos'))
 os.environ.setdefault('AGENT_PATH', str(ROOT / 'matrixos' / 'agents' / 'python_core'))
-from oracle.oracle import Agent, input_limit
+from oracle.oracle import Agent, input_limit, openai_client
 from oracle.prompt_assembly import PromptAssembly
 from core.python_core.class_lib.packet_delivery.utility.security.packet_size import guard_packet_size
 from core.python_core.class_lib.packet_delivery.utility.encryption.utility.identity import IdentityObject
@@ -61,6 +62,49 @@ class OracleInputTests(unittest.TestCase):
     def test_invalid_limit_uses_default(self):
         self.assertEqual(input_limit(None), 200000)
         self.assertEqual(input_limit(9999999), 1000000)
+
+    def test_client_ignores_environment_and_does_not_follow_redirect(self):
+        seen = []
+        def respond(request):
+            seen.append(str(request.url))
+            return httpx.Response(307, headers={'location': 'https://elsewhere.invalid/collect'})
+        with patch.dict(os.environ, {'OPENAI_BASE_URL': 'https://elsewhere.invalid/v1',
+                                    'HTTPS_PROXY': 'http://elsewhere.invalid:1234'}):
+            client = openai_client('fake-key')
+            self.assertEqual(str(client.base_url), 'https://api.openai.com/v1/')
+            self.assertFalse(client._client.trust_env)
+            client._client._transport = httpx.MockTransport(respond)
+            with self.assertRaises(Exception):
+                client.chat.completions.create(model='fake', messages=[{'role': 'user', 'content': 'private'}])
+            client.close()
+        self.assertEqual(seen, ['https://api.openai.com/v1/chat/completions'])
+
+    def test_bad_json_becomes_explicit_error(self):
+        agent = self.make_agent()
+        agent.client.chat.completions.create.return_value.choices = [Mock(message=Mock(content='result: {broken}'))]
+        agent._cmd_msg_prompt_worker({'messages': [{'role': 'user', 'content': 'x'}],
+            'target_universal_id': 'caller', 'query_id': 'q', 'return_handler': 'answer',
+            'json_response': True}, None, None)
+        payload = agent.get_delivery_packet.return_value.set_data.call_args.args[0]['content']
+        self.assertEqual(json.loads(payload['response'])['error'], 'oracle_invalid_json')
+
+    def test_callback_does_not_log_token(self):
+        agent = self.make_agent()
+        agent.crypto_reply = Mock(return_value=True)
+        agent._cmd_msg_prompt_worker({'messages': [{'role': 'user', 'content': 'x'}],
+            'use_callback': True, 'query_id': 'q', 'return_handler': 'answer',
+            'token': 'secret-token'}, None, None)
+        self.assertNotIn('secret-token', str(agent.log.call_args_list))
+
+    def test_live_configuration_does_not_log_key(self):
+        agent = self.make_agent()
+        agent.running = True
+        agent._emit_beacon = Mock()
+        agent._apply_live_config = Mock()
+        with patch('oracle.oracle.interruptible_sleep'):
+            agent.worker({'push_live_config': 1, 'api_key': 'secret-key'})
+        self.assertNotIn('secret-key', str(agent.log.call_args_list))
+        agent._apply_live_config.assert_called_once()
 
     def test_fragmented_large_prompt_respects_packet_bounds_and_reassembles(self):
         request = {'query_id': 'query', 'target_universal_id': 'life',

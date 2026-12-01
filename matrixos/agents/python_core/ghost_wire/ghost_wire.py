@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT
 import sys
 import os
 for env_name in ("SITE_ROOT", "AGENT_PATH"):

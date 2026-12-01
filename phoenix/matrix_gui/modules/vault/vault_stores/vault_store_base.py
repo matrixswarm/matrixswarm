@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5.1 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5.1
 
 from abc import ABC, abstractmethod
 from copy import deepcopy

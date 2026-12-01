@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5.1 (“The Generals”)
+# Authored by Daniel F MacDonald and ChatGPT-5.1
 from PyQt6.QtWidgets import QFormLayout, QLineEdit, QComboBox
 from .base_editor import BaseEditor
 

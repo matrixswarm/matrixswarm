@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT
 # Gemini, code enhancements and Docstrings
 import sys
 import os
@@ -6,16 +6,7 @@ import copy
 sys.path.insert(0, os.getenv("SITE_ROOT"))
 sys.path.insert(0, os.getenv("AGENT_PATH"))
 
-# ╔════════════════════════════════════════════════════════╗
-# ║                   🧠 MATRIX AGENT 🧠                   ║
-# ║   Central Cortex · Tree Dispatcher · Prime Director    ║
-# ║     Forged in the core of Hive Zero | v3.0 Directive   ║
-# ║  Accepts: inject / replace / resume / kill / propagate ║
-# ╚════════════════════════════════════════════════════════╝
-# ╔═════════════════════════════════════════════════════════════╗
-# ║   THE SWARM IS ALIVE — AGENTS COMING OUT OF EVERY ORIFICE  ║
-# ║       Please take as many as your system can support        ║
-# ╚═════════════════════════════════════════════════════════════╝
+# Matrix is the root agent responsible for the swarm's lifecycle and routing.
 
 import time
 from pathlib import Path
@@ -281,21 +272,20 @@ class Agent(BootAgent, ReapStatusHandlerMixin):
     def canonize_gospel(self):
         gospel = {
             "type": "swarm_gospel",
-            "title": "The Gospel of Matrix",
+            "title": "Matrix identity and trust policy",
             "version": "v1.0",
             "written_by": "Matrix",
             "timestamp": int(time.time()),
             "doctrine": [
-                "Matrix is the only agent who may write or delete identities from the Book of Life.",
+                "Matrix controls the creation and removal of agent identities.",
                 "Matrix generates and signs each agent’s keypair.",
-                "Each agent receives a signed identity_token.json at birth.",
-                "Each agent receives a signed_public_key.json so others may verify its voice.",
-                "The full agent_tree_master.sig.json is signed by Matrix and lives in her codex.",
+                "Each agent receives a signed identity_token.json when initialized.",
+                "Each agent receives a signed_public_key.json for identity verification.",
+                "Matrix signs the full agent_tree_master.sig.json and stores it in its codex.",
                 "Agents receive only their slice, signed by Matrix, containing only what they need.",
-                "No agent may speak unless its public key is signed by Matrix.",
-                "Any agent without a valid signature is to be silenced by the swarm.",
-                "Private keys are never regenerated. Resurrection requires memory.",
-                "Every signature is a tongue. Every key is a soul. Every directive is a scroll.",
+                "Agents must use public keys signed by Matrix to communicate.",
+                "The swarm rejects agents without a valid signature.",
+                "Private keys are retained for agent recovery rather than regenerated.",
             ]
         }
 
@@ -310,7 +300,7 @@ class Agent(BootAgent, ReapStatusHandlerMixin):
             with open(output_path, "w", encoding="utf-8") as f:
                 json.dump(gospel, f, indent=2)
                 f.close()
-            print("[GOSPEL] 📜 Gospel of Matrix signed and written to codex.")
+            print("[IDENTITY] Matrix trust policy signed and written to codex.")
 
         except Exception as e:
             self.log(error=e, block="main_try")

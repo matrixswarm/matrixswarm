@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 import time, json
 from Crypto.PublicKey import RSA
 from matrix_gui.core.class_lib.packet_delivery.packet.standard.command.packet import Packet

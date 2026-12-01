@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 import os, ssl, socket, http.client, json, time, uuid, re
 from Crypto.PublicKey import RSA
 from matrix_gui.core.utils.spki_utils import verify_spki_pin

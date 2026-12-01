@@ -1,4 +1,4 @@
-#Authored by Daniel F MacDonald and ChatGPT aka The Generals
+#Authored by Daniel F MacDonald and ChatGPT
 #Gemini, doc-rocking the Swarm to perfection.
 import json
 import base64

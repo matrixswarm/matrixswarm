@@ -1,5 +1,5 @@
 """
-Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+Authored by Daniel F MacDonald and ChatGPT-5
 Module: Deploy Options Dialog
 
 This module provides the `DeployOptionsDialog` class, a PyQt6-based dialog for configuring directive deployment options.

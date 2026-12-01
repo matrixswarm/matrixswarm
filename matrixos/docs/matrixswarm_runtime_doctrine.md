@@ -1,4 +1,4 @@
-Swarm Codex Entry (for future Generals):
+Swarm Codex Entry (for future maintainers):
 MatrixSwarm Runtime Doctrine:
 Agents as Services:
 

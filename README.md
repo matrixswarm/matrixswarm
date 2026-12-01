@@ -89,6 +89,10 @@ For current development and installation, clone this repository. The final stand
 
 MatrixSwarm 1.1 is currently pre-release software. Review configuration, networking, security policy, and deployment behavior before using it in production.
 
+## Artwork
+
+The “two generals” imagery is playful fan art and cosplay created as part of the project’s history. It is a creative theme, not a description of the software or an affiliation.
+
 ## Authorship and Architecture
 
 **Daniel F. MacDonald** — Creator, project lead, human author, and copyright holder.

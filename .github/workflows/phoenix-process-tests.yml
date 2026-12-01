@@ -47,6 +47,10 @@ jobs:
         run: python -B -m phoenix_test_terminal run cold-start --report cold-start-report.json
       - name: Exercise registry persistence and rejected transactions
         run: python -B -m phoenix_test_terminal run registry-lifecycle --report registry-report.json
+      - name: Verify registry sizing and launcher theme
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -B -m unittest tests.test_registry_editor_screen_size tests.test_phoenix_theme_location tests.test_phoenix_data_location
       - name: Verify Terminal Mode window, access policy and encrypted metadata
         env:
           QT_QPA_PLATFORM: offscreen

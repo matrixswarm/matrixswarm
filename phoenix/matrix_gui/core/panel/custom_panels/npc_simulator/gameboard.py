@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 import uuid, time
 from PyQt6.QtWidgets import QVBoxLayout, QLabel, QGridLayout, QPushButton, QHBoxLayout
 from matrix_gui.core.class_lib.packet_delivery.packet.standard.command.packet import Packet

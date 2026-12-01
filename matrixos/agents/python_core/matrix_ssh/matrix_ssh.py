@@ -1,4 +1,4 @@
-# Authored by The Generals — Victory Always Edition
+# Authored by Daniel F MacDonald and ChatGPT
 """Durable, double-wrapped SSH ingress for MatrixSwarm."""
 
 import hashlib

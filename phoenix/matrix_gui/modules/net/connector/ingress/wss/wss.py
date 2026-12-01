@@ -1,5 +1,5 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
-import os, ssl, json, time, socket, tempfile, uuid
+# Authored by Daniel F MacDonald and ChatGPT-5
+import ssl, json, time, socket, uuid
 from websocket import create_connection
 from Crypto.PublicKey import RSA
 
@@ -7,6 +7,7 @@ from websocket._exceptions import WebSocketTimeoutException, WebSocketBadStatusE
 from matrix_gui.core.emit_gui_exception_log import emit_gui_exception_log
 from matrix_gui.modules.net.entity.adapter.agent_cert_wrapper import AgentCertWrapper
 from matrix_gui.core.utils.spki_utils import verify_spki_pin
+from matrix_gui.core.utils.cert_loader import tls_credential_files
 from matrix_gui.core.utils import crypto_utils
 from matrix_gui.core.connector_bus import ConnectorBus
 from matrix_gui.core.class_lib.packet_delivery.packet.standard.command.packet import Packet
@@ -18,31 +19,15 @@ HELLO_MAX_BYTES = 16384
 class WSSTrustError(ConnectionError):
     """A terminal peer-identity failure, distinct from a temporary outage."""
 
-def _write_temp_pem(data: str, suffix=".pem"):
-    """
-    Write certificate or key data to a secure temporary PEM file.
-
-    Args:
-        data (str): PEM-formatted certificate or key.
-        suffix (str): File suffix (default ".pem").
-
-    Returns:
-        str: Filesystem path to the created temporary PEM file.
-    """
-    fd, path = tempfile.mkstemp(suffix=suffix)
-    with os.fdopen(fd, "w") as f:
-        f.write(data)
-    return path
-
 def _establish_connection(host, port, agent, deployment, session_id, timeout=5):
     """
     Create and authenticate a secure WebSocket connection.
 
-    1. Writes client cert/key to temp PEM files.
+    1. Loads client credentials using anonymous memory when available.
     2. Opens WSS without CA/hostname identity checks.
     3. Authenticates the server using the deployment SPKI pin.
     4. Sends a signed 'hello' handshake message.
-    5. Cleans up temp PEM files.
+    5. Releases transient credential storage.
 
     Args:
         host (str): WebSocket server hostname.
@@ -57,7 +42,6 @@ def _establish_connection(host, port, agent, deployment, session_id, timeout=5):
     """
     cert_adapter = None
     ws = None
-    cert_path = key_path = None
     try:
         cert_adapter = AgentCertWrapper(agent, deployment)
         required_tls = {
@@ -72,24 +56,20 @@ def _establish_connection(host, port, agent, deployment, session_id, timeout=5):
                 + ", ".join(missing_tls)
             )
 
-        cert_path = _write_temp_pem(cert_adapter.cert)
-        key_path = _write_temp_pem(cert_adapter.key)
         url = f"wss://{host}:{port}/ws"
-
-        ws = create_connection(
-            url,
-            timeout=timeout,
-            subprotocols=[HELLO_PROTOCOL],
-            sslopt={
-                "certfile": cert_path,
-                "keyfile": key_path,
-                # The exact deployment SPKI pin is the server identity trust
-                # anchor. CA/hostname checks would reject IP targets before
-                # that pin can be evaluated.
-                "cert_reqs": ssl.CERT_NONE,
-                "check_hostname": False,
-            },
-        )
+        with tls_credential_files(cert_adapter.cert, cert_adapter.key) as (cert_path, key_path):
+            ws = create_connection(
+                url,
+                timeout=timeout,
+                subprotocols=[HELLO_PROTOCOL],
+                sslopt={
+                    "certfile": cert_path,
+                    "keyfile": key_path,
+                    # The deployment SPKI pin authenticates the server below.
+                    "cert_reqs": ssl.CERT_NONE,
+                    "check_hostname": False,
+                },
+            )
 
         # Authenticate the peer before sending the signed hello.
         peer_cert = ws.sock.getpeercert(binary_form=True)
@@ -175,17 +155,6 @@ def _establish_connection(host, port, agent, deployment, session_id, timeout=5):
             e,
         )
         return None
-    finally:
-        for path in (cert_path, key_path):
-            if path and os.path.exists(path):
-                try:
-                    os.remove(path)
-                except OSError as cleanup_error:
-                    emit_gui_exception_log(
-                        "[wss._establish_connection] temporary PEM cleanup failed",
-                        cleanup_error,
-                    )
-        print("[CERT_LOADER][WSS] 🧹 Temporary client certificate files cleaned")
 # ----------------------------------------------------------------------
 class WSSConnector(BaseConnector):
     """

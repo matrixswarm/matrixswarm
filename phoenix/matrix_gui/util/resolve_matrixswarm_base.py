@@ -24,6 +24,10 @@ def resolve_matrixswarm_base():
     if possible.exists() and (possible / ".matrix").exists():
         return possible
 
-    # 4. Full fallback — DEV MODE
-    print("[⚠ DEV MODE] No .swarm or valid .matrixswarm detected — using current working directory.")
-    return here
+    # A desktop launcher may start in a read-only system directory. Use a
+    # predictable user-owned location when no explicit workspace is configured.
+    if os.name == "nt":
+        data_home = Path(os.getenv("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        return data_home / "MatrixSwarm"
+    data_home = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return data_home / "matrixswarm"

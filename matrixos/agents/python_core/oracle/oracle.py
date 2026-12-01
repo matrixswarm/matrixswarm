@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT
 # Gemini, code enhancements and Docstrings
 import sys
 import os
@@ -9,6 +9,7 @@ sys.path.insert(0, os.getenv("AGENT_PATH"))
 import time
 from core.python_core.utils.swarm_sleep import interruptible_sleep
 from openai import OpenAI
+import httpx
 from core.python_core.boot_agent import BootAgent
 from core.python_core.agent_progress import AgentProgress, failure_reason
 from core.python_core.class_lib.packet_delivery.utility.encryption.utility.identity import IdentityObject
@@ -16,6 +17,12 @@ from oracle.prompt_assembly import PromptAssembly
 
 DEFAULT_MAX_INPUT_CHARS = 200_000
 MAX_INPUT_CHARS = 1_000_000
+
+
+def openai_client(api_key):
+    """Keep prompts and credentials on the intended, TLS-verified API route."""
+    return OpenAI(api_key=api_key, base_url="https://api.openai.com/v1",
+                  http_client=httpx.Client(verify=True, trust_env=False, follow_redirects=False))
 
 
 def input_limit(value):
@@ -60,7 +67,7 @@ class Agent(BootAgent):
             self.temperature = config.get("temperature",0)
             self.response_mode = config.get("response_mode", "terse")
             self.max_input_chars = input_limit(config.get("max_input_chars", DEFAULT_MAX_INPUT_CHARS))
-            self.client = OpenAI(api_key=self.api_key)
+            self.client = openai_client(self.api_key)
 
             self.dump_incoming_prompts = bool(config.get("dump_incoming_prompts", False))
 
@@ -258,11 +265,16 @@ class Agent(BootAgent):
                             self.log(f"[ORACLE][JSON][WARN] Model returned non-JSON: {je}")
                             import re
                             match = re.search(r'(\[.*\]|\{.*\})', response, re.S)
-                            response = match.group(1) if match else "[]"
+                            candidate = match.group(1) if match else ""
+                            try:
+                                json.loads(candidate)
+                                response = candidate
+                            except (ValueError, TypeError):
+                                response = json.dumps({"error": "oracle_invalid_json"})
 
                 except Exception as e:
                     self.log("[ORACLE][FATAL] chat completion crashed.", error=e)
-                    response = "[]"
+                    response = json.dumps({"error": "oracle_request_failed"}) if json_response else "Oracle request failed."
 
             if use_callback:
                 self.log(f"[ORACLE] ✅ Completed analysis for Phoenix.")
@@ -287,7 +299,7 @@ class Agent(BootAgent):
                 )
 
                 if ok:
-                    self.log(f"[ORACLE] Sent callback reply → {return_handler} (session={session_id}, token={token})")
+                    self.log(f"[ORACLE] Sent callback reply → {return_handler} (session={session_id})")
                 else:
                     self.log("[ORACLE][ERROR] crypto_reply failed for callback mode.")
 
@@ -405,7 +417,7 @@ class Agent(BootAgent):
 
             # Detect config changes dynamically
             if isinstance(config, dict) and bool(config.get("push_live_config", 0)):
-                self.log(f"[ORACLE] 🔁 Live config update detected: {config}")
+                self.log("[ORACLE] 🔁 Live config update detected.")
                 self._apply_live_config(config)
 
             interruptible_sleep(self, 5)
@@ -432,7 +444,7 @@ class Agent(BootAgent):
             # --- API key reload ---
             if new_key != self.api_key:
                 with self._cfg_lock:
-                    self.client = OpenAI(api_key=new_key)
+                    self.client = openai_client(new_key)
                     self.api_key = new_key
                     self.log("[ORACLE][LIVE] API key updated and client reloaded")
 

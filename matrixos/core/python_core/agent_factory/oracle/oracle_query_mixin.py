@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT 5.2 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT 5.2
 import time
 import threading
 import uuid

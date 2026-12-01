@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5.1 (“The Generals”)
+# Authored by Daniel F MacDonald and ChatGPT-5.1
 import base64, uuid
 from pathlib import Path
 import re

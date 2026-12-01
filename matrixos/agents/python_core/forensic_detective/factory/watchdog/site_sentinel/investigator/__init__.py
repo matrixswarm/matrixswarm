@@ -1,5 +1,9 @@
 """Forensic interpretation of Site Sentinel evidence."""
 
+import re
+
+INVESTIGATOR_VERSION = "1.0.0"
+
 
 class Investigator:
     def __init__(self, agent_ref, service_name, all_events):
@@ -8,7 +12,7 @@ class Investigator:
         self.all_events = all_events
 
     def add_specific_findings(self, findings):
-        self.agent.log("Running SITE-SENTINEL-specific forensic checks")
+        self.agent.log(f"Running SITE-SENTINEL forensic investigator v{INVESTIGATOR_VERSION}")
         event = next(
             (
                 item for item in reversed(self.all_events)
@@ -37,6 +41,28 @@ class Investigator:
         else:
             summary = f"Site Sentinel confirmed a critical condition: {status}."
 
+        for name in ("public", "origin"):
+            probe = metrics.get(name)
+            if not isinstance(probe, dict):
+                continue
+            fields = []
+            for key, label in (("status", "HTTP status"), ("error", "error type"),
+                               ("phase", "phase"), ("elapsed_ms", "elapsed ms"),
+                               ("observed_at_utc", "observed UTC"),
+                               ("body_complete", "body complete"),
+                               ("transport_ok", "transport OK"),
+                               ("content_ok", "content OK"), ("assets_ok", "assets OK")):
+                value = probe.get(key)
+                if isinstance(value, (str, int, float, bool)):
+                    fields.append(f"{label}={str(value)[:100]}")
+            chain = probe.get("error_chain")
+            if isinstance(chain, list):
+                types = [item for item in chain[:4]
+                         if isinstance(item, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", item)]
+                if types:
+                    fields.append("error chain=" + " -> ".join(types))
+            summary += f"\n{name.capitalize()} probe: " + (", ".join(fields) or "details unavailable") + "."
+
         traffic = metrics.get("traffic", {}) or {}
         top_ips = traffic.get("top_ips", []) or []
         if top_ips:
@@ -53,5 +79,6 @@ class Investigator:
                 f"memory={metrics.get('memory_pct')}%, "
                 f"load/core={metrics.get('load_per_cpu')}."
             )
-        findings.insert(0, f"**Concise Analysis:**\n---\n{summary}\n---")
+        findings.insert(0, f"**Concise Analysis:**\n---\n{summary}\n"
+                           f"Site Sentinel investigator v{INVESTIGATOR_VERSION}\n---")
         return findings

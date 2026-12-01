@@ -144,7 +144,8 @@ class PublicReleaseSecurityTests(unittest.TestCase):
             "phoenix/matrix_gui/core/utils/cert_loader.py"
         )
         self.assertIn("tempfile.NamedTemporaryFile(", loader_source)
-        self.assertGreaterEqual(loader_source.count("0o600"), 2)
+        self.assertIn("0o600", loader_source)
+        self.assertIn("memfd_create", loader_source)
         self.assertIn("os.unlink(path)", loader_source)
         self.assertIn(
             "Failed to remove temporary TLS credential material",

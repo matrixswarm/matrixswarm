@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5
 from matrix_gui.modules.common.crypto.interfaces.symmetric_encryption_consumer import SymmetricEncryptionConsumer
 from matrix_gui.modules.directive.entity.agent import Agent
 

@@ -36,6 +36,6 @@ class DirectiveCleaner:
         try:
             with open(self.directive_path, "w", encoding="utf-8") as f:
                 json.dump(self.cleaned_tree, f, indent=4)
-            print("[CLEANER] Book of Life cleaned and saved.")
+            print("[CLEANER] Identity records cleaned and saved.")
         except Exception as e:
             print(f"[CLEANER] Failed to save cleaned directive: {e}")

@@ -26,6 +26,26 @@ spec.loader.exec_module(analysis)
 
 
 class SiteSentinelTests(unittest.TestCase):
+    def test_forensic_report_lists_probe_evidence_without_url_secrets(self):
+        spec = importlib.util.spec_from_file_location("site_investigator", INVESTIGATOR_PATH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        class Agent:
+            def log(self, *args, **kwargs):
+                pass
+        event = {"service_name": "site_sentinel", "severity": "CRITICAL",
+                 "status": "SITE_UNAVAILABLE", "metrics": {
+                     "public": {"status": 200, "phase": "response_body",
+                                "error": "ConnectionError", "elapsed_ms": 12000,
+                                "body_complete": False, "url": "https://example.test/?token=secret"},
+                     "origin": {"status": "ERR", "error": "ReadTimeout", "elapsed_ms": 10000}}}
+        report = module.Investigator(Agent(), "site_sentinel", [event]).add_specific_findings([])[0]
+        for value in ("Site Sentinel investigator v1.0.0", "Public probe:", "HTTP status=200", "phase=response_body",
+                      "error type=ConnectionError", "elapsed ms=12000", "body complete=False",
+                      "Origin probe:", "error type=ReadTimeout"):
+            self.assertIn(value, report)
+        self.assertNotIn("secret", report)
+
     def test_combined_access_log_parser(self):
         event = analysis.parse_access_line(
             '203.0.113.8 - - [09/Sep/2026:21:00:00 +0000] '

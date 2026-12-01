@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT
 from uuid import uuid4
 from datetime import datetime
 def make_reaper_node(universal_id):

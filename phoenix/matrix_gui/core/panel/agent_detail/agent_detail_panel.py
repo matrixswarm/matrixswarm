@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT
 import datetime
 from PyQt6.QtGui import QColor, QBrush
 from PyQt6.QtWidgets import (

@@ -1,4 +1,4 @@
-# Authored by Daniel F MacDonald and ChatGPT-5.3 aka The Generals
+# Authored by Daniel F MacDonald and ChatGPT-5.3
 import base64
 import email
 import hashlib
