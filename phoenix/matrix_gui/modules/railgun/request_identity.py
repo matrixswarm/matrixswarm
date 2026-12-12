@@ -7,7 +7,7 @@ import uuid
 from matrix_gui.modules.railgun.remote_shell import (
     _ALLOWED_BOOT_FLAGS,
     default_linux_user,
-    derive_runtime_capabilities,
+    deployment_runtime_capabilities,
 )
 
 
@@ -68,9 +68,7 @@ def session_control_identity(vault, deployment_id, action, flags, expected_scope
                      "pin": target.get("trusted_host_fingerprint", "")}
     if actual_target != recorded_target:
         raise ControlIdentityError("TARGET_CHANGED")
-    stored_agents = record.get("agents", {})
-    capabilities = (derive_runtime_capabilities(stored_agents) if stored_agents
-                    else record.get("runtime_capabilities") or {})
+    capabilities = deployment_runtime_capabilities(record)
     intent = {"action": action, "universe": record.get("universe") or record.get("label"),
               "linux_user": record.get("linux_user") or default_linux_user(record.get("label", "phoenix")),
               "flags": flags,

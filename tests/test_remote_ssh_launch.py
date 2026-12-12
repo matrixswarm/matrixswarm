@@ -64,7 +64,7 @@ class RemoteSSHLaunchTests(unittest.TestCase):
             )
         finally:
             helper._root_shell = root_shell
-        begin = command.index('for MANAGED_DIR in "$PLUGIN_DIR" "$QUARANTINE_DIR" "$SNAPSHOT_ROOT"; do')
+        begin = command.index('for MANAGED_DIR in "$PLUGIN_DIR" "$SNAPSHOT_ROOT"; do')
         end = command.index('\ndone', begin) + len('\ndone')
         self.assertNotIn('install -d -o root -g root -m 0750 "$QUARANTINE_DIR"', command)
         preflight = command[begin:end]
@@ -74,7 +74,7 @@ class RemoteSSHLaunchTests(unittest.TestCase):
             target.mkdir(mode=0o700)
             (target / "child").mkdir()
             (root / "redirect").symlink_to(target, target_is_directory=True)
-            values = {"PLUGIN_DIR": root / "redirect" / "child", "QUARANTINE_DIR": root / "quarantine", "SNAPSHOT_ROOT": root / "snapshot"}
+            values = {"PLUGIN_DIR": root / "redirect" / "child", "SNAPSHOT_ROOT": root / "snapshot"}
             declarations = "\n".join(f"{key}={shlex.quote(str(value))}" for key, value in values.items())
             result = subprocess.run(["sh", "-c", declarations + "\n" + preflight], capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
@@ -195,7 +195,7 @@ class RemoteSSHLaunchTests(unittest.TestCase):
 
         control_source = source(self.launcher_paths[0])
         self.assertIn(
-            "derive_runtime_capabilities(stored_agents)",
+            "deployment_runtime_capabilities(self.deployment)",
             control_source,
         )
 
@@ -218,6 +218,143 @@ class RemoteSSHLaunchTests(unittest.TestCase):
             with self.subTest(payload=payload):
                 with self.assertRaises(ValueError):
                     helper.validate_remote_token(payload, "Universe")
+
+    @staticmethod
+    def signing():
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        agent = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        operator = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        return {
+            "privkey": agent.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.NoEncryption(),
+            ).decode(),
+            "remote_pubkey": operator.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
+            ).decode(),
+            "pubkey": "untrusted metadata",
+        }
+
+    def test_quarantine_is_opt_in_and_revoked_on_removal_or_stop(self):
+        helper = load_module(self.shell_helper_path, "quarantine_opt_in")
+        fake = {"name": "tripwire_lite", "config": {"quarantine_roots": ["/var/www/site"]}}
+        tree = {"name": "matrix", "config": {"nested": fake}, "children": [
+            {"name": "tripwire_lite", "config": {"watch_paths": ["/var/www/site"]}},
+            {"name": "wordpress_plugin_guard", "config": {"quarantine_dir": "/opt/quarantine/legacy"}},
+            dict(fake, enabled=False),
+        ]}
+        capabilities = helper.derive_runtime_capabilities(tree)
+        self.assertFalse(capabilities.get("quarantine"))
+        self.assertEqual(capabilities["wordpress"]["snapshot_root"], "")
+        self.assertNotIn("quarantine_dir", capabilities["wordpress"])
+        for action in ("start", "restart", "stop"):
+            command = helper.build_remote_matrixd_command(
+                action=action, universe="example", linux_user="matrix-example",
+                runtime_capabilities=capabilities,
+            )
+            self.assertIn('rm -f "/etc/sudoers.d/matrixswarm-$SWARM_USER-quarantine"', command)
+            self.assertIn('rm -f "/etc/matrixswarm/quarantine/$SWARM_USER.json"', command)
+            self.assertNotIn("/matrix/scripts/matrix-quarantine", command)
+            self.assertNotIn("QUARANTINE_DIR", command)
+        self.assertFalse(any("WRITE" in line for line in helper.describe_runtime_capabilities(capabilities)))
+
+    def test_quarantine_is_bound_to_signed_directive_and_saved_for_restart(self):
+        helper = load_module(self.shell_helper_path, "quarantine_grant")
+        root = "/sites/my-site.com/public_html/public"
+        plugins = "/sites/example/public_html/wp-content/plugins"
+        first, second = self.signing(), self.signing()
+        nodes = [
+            {"name": "tripwire_lite", "universal_id": "tw-7", "config": {
+                "watch_paths": ["/var/www/other"], "quarantine_roots": [root],
+                "security": {"signing": first}}},
+            {"name": "wordpress_plugin_guard", "universal_id": "guard-3", "config": {
+                "plugin_dir": plugins, "quarantine_service": True, "security": {"signing": second}}},
+        ]
+        capabilities = helper.derive_runtime_capabilities(nodes)
+        saved = {"agents": [{"name": n["name"], "config": {}} for n in nodes],
+                 "runtime_capabilities": capabilities}
+        self.assertEqual(helper.deployment_runtime_capabilities(saved), capabilities)
+        with mock.patch.object(helper, "_root_shell", side_effect=lambda command: command):
+            command = helper.build_remote_matrixd_command(
+                action="restart", universe="fixture", linux_user="matrix-fixture",
+                runtime_capabilities=capabilities, request_id="a" * 32,
+            )
+        raw = base64.b64decode(command.split("--command-b64 ")[1]).decode()
+        if shutil.which("sh"):
+            subprocess.run(["sh", "-n"], input=raw, text=True, check=True)
+        self.assertLess(raw.index("test -f /matrix/scripts/matrix-quarantine"), raw.index("matrixd kill"))
+        self.assertLess(raw.index("from Crypto.Signature import pss"), raw.index("matrixd kill"))
+        policy_line = next(line for line in raw.splitlines() if "matrix-quarantine --provision" in line)
+        policy = json.loads(base64.b64decode(shlex.split(policy_line)[6]))
+        self.assertEqual(policy, capabilities["quarantine"])
+        self.assertEqual([(item["uid"], item["kind"], item["roots"]) for item in policy],
+                         [("tw-7", "file", [root]), ("guard-3", "plugin", [plugins])])
+        for grant, signing in zip(policy, (first, second)):
+            self.assertEqual(grant["operator_pubkey"], signing["remote_pubkey"])
+            self.assertTrue(grant["agent_pubkey"].startswith("-----BEGIN PUBLIC KEY-----"))
+            self.assertNotIn("PRIVATE", json.dumps(grant))
+            self.assertNotIn("untrusted", json.dumps(grant))
+        rules = [line for line in raw.splitlines() if "NOPASSWD" in line and "matrix-quarantine" in line]
+        self.assertEqual(len(rules), 1)
+        self.assertIn("NOPASSWD: /matrix/.venv/bin/python3 -I /matrix/scripts/matrix-quarantine --request\\n", rules[0])
+        self.assertNotIn("*", rules[0])
+        for patch in ({"kind": "shell"}, {"agent_pubkey": first["privkey"]},
+                      {"roots": ["/"]}, {"agent_pubkey": second["remote_pubkey"]},
+                      {"privkey": first["privkey"]}, {"uid": "bad/uid"}):
+            with self.assertRaises(ValueError):
+                helper.validate_runtime_capabilities({"quarantine": [dict(policy[0], **patch), policy[1]]})
+
+    def test_quarantine_rejects_ambiguous_paths_flags_and_missing_signatures(self):
+        helper = load_module(self.shell_helper_path, "quarantine_invalid")
+        for path in ("/", "/var/www", "/sites/one", "/sites/one/private",
+                     "/var/www/../../etc", "/var/www/a//b", "/var/www/a/.", "/var/www/a/",
+                     "/var/www/a;b", "/var/www/a\n", "/var/www/" + "x" * 510, None):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                helper.validate_quarantine_root(path)
+        for name, config in (
+            ("wordpress_plugin_guard", {"quarantine_service": "false"}),
+            ("wordpress_plugin_guard", {"quarantine_service": True, "plugin_dir": "/var/www/site"}),
+            ("tripwire_lite", {"quarantine_roots": "/var/www/site"}),
+            ("tripwire_lite", {"quarantine_roots": ["/var/www/site"]}),
+        ):
+            with self.assertRaises(ValueError):
+                helper.derive_runtime_capabilities({"name": name, "universal_id": "fixture", "config": config})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux readlink preflight")
+    def test_wordpress_checks_all_sites_and_only_requires_writable_explicit_snapshots(self):
+        helper = load_module(self.shell_helper_path, "wordpress_preflight_access")
+        sites = [{"name": "wordpress_plugin_guard", "config": config} for config in (
+            {"plugin_dir": "/var/www/one/wp-content/plugins"},
+            {"plugin_dir": "/var/www/two/wp-content/plugins", "snapshot_root": "/opt/swarm/snapshots"},
+        )]
+        capabilities = helper.derive_runtime_capabilities(sites)
+        with mock.patch.object(helper, "_root_shell", side_effect=lambda command: command):
+            command = helper.build_remote_matrixd_command(
+                action="start", universe="fixture", linux_user="matrix-fixture",
+                runtime_capabilities=capabilities,
+            )
+        for site in sites:
+            self.assertIn("PLUGIN_DIR=" + site["config"]["plugin_dir"], command)
+        start = command.index('for MANAGED_DIR in "$PLUGIN_DIR"')
+        preflight = command[start:command.index("\ndone", start) + len("\ndone")]
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            plugin, snapshot = folder / "plugins", folder / "snapshot"
+            plugin.mkdir()
+            snapshot.mkdir()
+            script = (
+                'set -eu\nSWARM_USER=fixture\n'
+                f'PLUGIN_DIR={shlex.quote(str(plugin))}\n'
+                'runuser() { printf "%s %s\\n" "$5" "$6"; }\n'
+                'SNAPSHOT_ROOT=\n' + preflight + "\n"
+                f'SNAPSHOT_ROOT={shlex.quote(str(snapshot))}\n' + preflight
+            )
+            result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True)
+            self.assertIn(f"-r {plugin}", result.stdout)
+            self.assertNotIn(f"-w {plugin}", result.stdout)
+            self.assertIn(f"-w {snapshot}", result.stdout)
 
     def test_remote_shell_data_is_one_quoted_argument(self):
         helper = load_module(self.shell_helper_path, "remote_shell_quoting")

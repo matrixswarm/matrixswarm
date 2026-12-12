@@ -183,9 +183,14 @@ class Agent(BootAgent):
 
     def resolve_zip_to_latlon(self, zip_code):
         try:
-            url = f"http://api.zippopotam.us/us/{zip_code}"
-            resp = requests.get(url, timeout=5)
+            zipcode = str(zip_code).strip()
+            if not re.fullmatch(r"[0-9]{5}", zipcode):
+                raise ValueError("Expected a five-digit US ZIP code")
+            url = f"https://api.zippopotam.us/us/{zipcode}"
+            resp = requests.get(url, timeout=5, allow_redirects=False)
             resp.raise_for_status()
+            if resp.status_code != 200:
+                raise ValueError("Unexpected ZIP lookup response")
             data = resp.json()
             coords = data["places"][0]
             lat = coords["latitude"]

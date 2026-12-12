@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
 
 from matrix_gui.core.emit_gui_exception_log import emit_gui_exception_log
 from matrix_gui.core.panel.control_bar import PanelButton
+from matrix_gui.core.panel.alert_gateway import AlertGatewayControl
 from matrix_gui.core.panel.custom_panels.interfaces.base_panel_interface import (
     PhoenixPanelInterface,
 )
@@ -219,6 +220,8 @@ class DiscordRelay(PhoenixPanelInterface):
 
     def _build_layout(self):
         layout = QVBoxLayout()
+        self.gateway = AlertGatewayControl(self)
+        layout.addWidget(self.gateway)
 
         instructions = QLabel(
             "Paste the complete encrypted Discord alert below, then click "
@@ -231,6 +234,7 @@ class DiscordRelay(PhoenixPanelInterface):
         input_box = QGroupBox("🔐 Encrypted Discord Alert")
         input_layout = QVBoxLayout(input_box)
         self.encrypted_alert_input = QTextEdit()
+        self.encrypted_alert_input.setAcceptRichText(False)
         self.encrypted_alert_input.setPlaceholderText(
             "Paste the Discord alert here, beginning with\n"
             "MATRIXSWARM-ENCRYPTED-ALERT-V1"
@@ -365,10 +369,10 @@ class DiscordRelay(PhoenixPanelInterface):
         self.encrypted_alert_input.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _connect_signals(self):
-        pass
+        self.gateway.load()
 
     def _disconnect_signals(self):
-        pass
+        self.gateway.client.disconnect_bus()
 
     def get_panel_buttons(self):
         return [

@@ -15,6 +15,9 @@
             "telegram": null
         },
         {
+            "persistent_state": null
+        },
+        {
             "packet_signing": {
                 "in": true,
                 "out": true

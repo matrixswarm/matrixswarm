@@ -1,0 +1,455 @@
+"""One request per invocation. Run with the administrator-owned isolated Python."""
+import base64
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import re
+import secrets
+import signal
+import sqlite3
+import stat
+import sys
+import tempfile
+import time
+from contextlib import closing, contextmanager, ExitStack
+from pathlib import Path
+
+from Crypto.Hash import SHA256
+from Crypto.PublicKey import RSA
+from Crypto.Signature import pss
+
+ADMIN_UID = 0
+POLICY = Path("/etc/matrixswarm/quarantine")
+STORE = Path("/var/lib/matrixswarm/quarantine")
+SITE_BASE = Path("/")
+COMPONENT = re.compile(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,254}")
+IDENTIFIER = re.compile(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}")
+HEX_ID = re.compile("[0-9a-f]{32}")
+DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+MAX_BYTES = 512 * 1024 * 1024
+
+
+class Denied(Exception):
+    """Only fixed diagnostic codes may cross the privilege boundary."""
+
+
+def require(condition, code="invalid_request"):
+    if not condition:
+        raise Denied(code)
+
+
+def json_bytes(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
+
+
+def private_dir(path):
+    # All ancestors, including an existing final directory, must be trusted.
+    for part in reversed([path, *path.parents]):
+        if not part.exists():
+            part.mkdir(mode=0o700, exist_ok=True)
+        st = part.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid == ADMIN_UID and not st.st_mode & 0o022,
+                "unsafe_service_directory")
+    require(not path.stat().st_mode & 0o077, "unsafe_service_directory")
+
+
+def identity(st):
+    return [st.st_dev, st.st_ino]
+
+
+def mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+        for line in info:
+            if line.startswith("mnt_id:"):
+                return int(line.split()[1])
+    raise Denied("mount_unavailable")
+
+
+@contextmanager
+def directory(base, parts=(), *, mount=None):
+    fd = os.open(base, DIR) if isinstance(base, Path) else os.dup(base)
+    try:
+        for name in parts:
+            require(name not in ("", ".", "..") and "/" not in name)
+            child = os.open(name, DIR, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            if mount is not None:
+                require(mount_id(fd) == mount, "mount_changed")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def approved_root(path, kind):
+    require(isinstance(path, str) and path.startswith("/") and len(path) <= 512, "invalid_root")
+    parts = path[1:].split("/")
+    require(all(COMPONENT.fullmatch(part) for part in parts), "invalid_root")
+    sites = len(parts) >= 3 and parts[0] == "sites" and parts[2] == "public_html"
+    require(sites or (len(parts) >= 3 and parts[:2] == ["var", "www"]), "invalid_root")
+    if kind == "plugin":
+        require(len(parts) >= 5 and parts[-2:] == ["wp-content", "plugins"], "invalid_plugin_root")
+    if sites:
+        # One supported deployment alias. Never follow it through the kernel.
+        with directory(SITE_BASE, parts[:2]) as site:
+            link = os.stat("public_html", dir_fd=site, follow_symlinks=False)
+            if stat.S_ISLNK(link.st_mode):
+                parent = os.fstat(site)
+                require(link.st_uid == parent.st_uid == ADMIN_UID and not parent.st_mode & 0o022,
+                        "untrusted_release_alias")
+                target = os.readlink("public_html", dir_fd=site).split("/")
+                require(len(target) == 2 and target[0] == "releases"
+                        and COMPONENT.fullmatch(target[1]), "invalid_release_alias")
+                parts = parts[:2] + target + parts[3:]
+    return parts
+
+
+def verify_key(pem):
+    require(isinstance(pem, str) and len(pem) < 2048 and pem.startswith("-----BEGIN PUBLIC KEY-----"))
+    key = RSA.import_key(pem)
+    require(not key.has_private() and 2048 <= key.size_in_bits() <= 4096)
+    return key
+
+
+def provision(user, universe, grants):
+    private_dir(POLICY)
+    require(IDENTIFIER.fullmatch(universe) and isinstance(grants, list) and 1 <= len(grants) <= 16)
+    owner = pwd.getpwnam(user).pw_uid
+    require(owner != 0)
+    private_dir(STORE)
+    agents = {}
+    keys = set()
+    with directory(STORE) as store:
+        for grant in grants:
+            require(set(grant) == {"uid", "kind", "roots", "agent_pubkey", "operator_pubkey"})
+            uid, kind, roots = grant["uid"], grant["kind"], grant["roots"]
+            require(IDENTIFIER.fullmatch(uid) and uid not in agents and kind in ("file", "plugin"))
+            require(isinstance(roots, list) and 1 <= len(roots) <= 16 and len(set(roots)) == len(roots)
+                    and (kind != "plugin" or len(roots) == 1))
+            for field in ("agent_pubkey", "operator_pubkey"):
+                key = verify_key(grant[field])
+                require(key.n not in keys, "duplicate_key")
+                keys.add(key.n)
+            pinned = {}
+            for root in roots:
+                parts = approved_root(root, kind)
+                with directory(SITE_BASE, parts) as fd:
+                    require(mount_id(fd) == mount_id(store), "quarantine_requires_same_mount")
+                    pinned[root] = {"parts": parts, "identity": identity(os.fstat(fd))}
+            agents[uid] = dict(grant, roots=pinned)
+    policy = {"owner": owner, "universe": universe, "agents": agents}
+    name = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=POLICY, delete=False) as f:
+            name = f.name
+            f.write(json_bytes(policy))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, POLICY / (user + ".json"))
+        name = None
+        with directory(POLICY) as fd:
+            os.fsync(fd)
+    finally:
+        if name:
+            os.unlink(name)
+
+
+def verify(key, domain, data, signature):
+    try:
+        pss.new(verify_key(key)).verify(SHA256.new(domain + json_bytes(data)),
+                                        base64.b64decode(signature, validate=True))
+    except (ValueError, TypeError, KeyError):
+        raise Denied("invalid_signature") from None
+
+
+def authenticate(policy, envelope):
+    require(set(envelope) == {"request", "signature"})
+    req = envelope["request"]
+    require(isinstance(req, dict) and req.get("universe") == policy["universe"])
+    agent = policy["agents"].get(req.get("uid"))
+    require(agent is not None, "unapproved_agent")
+    verify(agent["agent_pubkey"], b"matrix-quarantine/request/v1\0", req, envelope["signature"])
+    actions = {"list": set(), "restore": {"id", "approval"},
+               "archive": {"path", "approval", "device", "inode", "ctime_ns"},
+               "quarantine": {"path", "kind", "reason", "device", "inode", "ctime_ns"}}
+    action = req["action"]
+    require(action in actions and set(req) == {"uid", "universe", "action", "timestamp", "nonce"} | actions[action])
+    now = int(time.time())
+    require(HEX_ID.fullmatch(req["nonce"]) and type(req["timestamp"]) is int
+            and abs(now - req["timestamp"]) <= 60, "expired_request")
+    if action in ("restore", "archive"):
+        approval = req["approval"]
+        require(set(approval) == {"expires", "signature"})
+        if action == "restore":
+            require(HEX_ID.fullmatch(req["id"]))
+            subject = {"id": req["id"]}
+        else:
+            subject = {"path": req["path"]}
+        expires = approval["expires"]
+        require(type(expires) is int and now <= expires <= now + 120, "expired_approval")
+        verify(agent["operator_pubkey"], b"matrix-quarantine/" + action.encode() + b"/v1\0",
+               dict(subject, uid=req["uid"], expires=expires), approval["signature"])
+    return agent, req
+
+
+@contextmanager
+def target(agent, path, store):
+    require(isinstance(path, str) and len(path) <= 2048)
+    matched = [r for r in agent["roots"] if path.startswith(r + "/")]
+    require(matched, "outside_approved_roots")
+    root = max(matched, key=len)
+    rest = path[len(root) + 1:].split("/")
+    require(0 < len(rest) <= 64 and all(x not in (".", "..", "") and x.isprintable()
+            and len(os.fsencode(x)) <= 255 for x in rest), "invalid_relative_path")
+    require(agent["kind"] == "file" or (len(rest) == 1 and COMPONENT.fullmatch(rest[0])),
+            "invalid_plugin_name")
+    pin = agent["roots"][root]
+    parts = approved_root(root, agent["kind"])
+    require(parts == pin["parts"], "release_changed")
+    with directory(SITE_BASE, parts) as fd:
+        require(identity(os.fstat(fd)) == pin["identity"] and mount_id(fd) == mount_id(store),
+                "approved_root_changed")
+        with directory(fd, rest[:-1], mount=mount_id(store)) as parent:
+            yield parent, rest[-1], pin["identity"]
+
+
+def finish_copy(src, dst, st):
+    """Reproduce ordinary site metadata in private staging. Refuse privileged files."""
+    mode = stat.S_IMODE(st.st_mode)
+    require(not mode & stat.S_ISUID and not (stat.S_ISREG(st.st_mode) and mode & stat.S_ISGID),
+            "unsafe_permissions")
+    os.fchown(dst, st.st_uid, st.st_gid)
+    os.fchmod(dst, mode)
+    for key in os.listxattr(src):
+        require(key in ("security.selinux", "system.posix_acl_access", "system.posix_acl_default")
+                or key.startswith("user."), "unsupported_attributes")
+        os.setxattr(dst, key, os.getxattr(src, key))
+    os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.fsync(dst)
+
+
+def fingerprint(parent, name, kind, copy_to=None):
+    """Hash a pinned file or a bounded plugin tree. Never read a device or follow a link."""
+    digest = hashlib.sha256()
+    expected_mount = mount_id(parent)
+    count = total = 0
+
+    def visit(fd, child, depth, dest):
+        nonlocal count, total
+        count += 1
+        require(count <= 20000 and depth <= 48, "tree_limit")
+        pinned = os.open(child, os.O_PATH | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            st = os.fstat(pinned)
+            is_dir = stat.S_ISDIR(st.st_mode)
+            require(mount_id(pinned) == expected_mount, "mount_changed")
+            require(is_dir or (stat.S_ISREG(st.st_mode) and st.st_nlink == 1), "unsafe_entry")
+            if not depth:
+                require(is_dir == (kind == "plugin"), "wrong_kind")
+            if kind == "plugin":
+                digest.update(json_bytes([child if depth else "", st.st_mode, st.st_uid, st.st_gid,
+                                          st.st_size if not is_dir else None]))
+            if is_dir:
+                with directory(fd, [child], mount=expected_mount) as sub, ExitStack() as stack:
+                    require(os.path.samestat(st, os.fstat(sub)), "entry_changed")
+                    if dest:
+                        os.mkdir(dest[1], 0o700, dir_fd=dest[0])
+                        out = stack.enter_context(directory(dest[0], [dest[1]]))
+                    names = []
+                    with os.scandir(sub) as entries:
+                        for entry in entries:
+                            names.append(entry.name)
+                            require(len(names) + count <= 20000, "tree_limit")
+                    for item in sorted(names):
+                        visit(sub, item, depth + 1, (out, item) if dest else None)
+                    digest.update(b"\0")
+                    if dest:
+                        finish_copy(sub, out, st)
+            else:
+                total += st.st_size
+                require(total <= MAX_BYTES, "size_limit")
+                with open(f"/proc/self/fd/{pinned}", "rb") as stream, ExitStack() as stack:
+                    if dest:
+                        out = stack.enter_context(os.fdopen(os.open(dest[1], os.O_WRONLY | os.O_CREAT |
+                            os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dest[0]), "wb"))
+                    remaining = st.st_size
+                    while remaining:
+                        block = stream.read(min(1024 * 1024, remaining))
+                        require(block, "entry_changed")
+                        digest.update(block)
+                        if dest:
+                            out.write(block)
+                        remaining -= len(block)
+                    if dest:
+                        out.flush()
+                        finish_copy(stream.fileno(), out.fileno(), st)
+            current = os.stat(child, dir_fd=fd, follow_symlinks=False)
+            require(os.path.samestat(st, current) and current.st_ctime_ns == st.st_ctime_ns, "entry_changed")
+            return st
+        finally:
+            os.close(pinned)
+
+    st = visit(parent, name, 0, copy_to)
+    return st, digest.hexdigest()
+
+
+def move(src, name, dst, new_name):
+    # RENAME_NOREPLACE is atomic and cannot fall back to a destructive copy.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(src, os.fsencode(name), dst, os.fsencode(new_name), 1) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
+def evidence(st):
+    return dict(device=st.st_dev, inode=st.st_ino, owner=st.st_uid, group=st.st_gid,
+                mode=stat.S_IMODE(st.st_mode), mtime_ns=st.st_mtime_ns)
+
+
+def transfer(db, store, agent, req, folder):
+    restoring = req["action"] == "restore"
+    capturing = req["action"] == "archive"
+    kind = agent["kind"]
+    if restoring:
+        row = db.execute("SELECT data,status FROM receipts WHERE id=? "
+                         "AND status IN ('quarantined','archived')", (req["id"],)).fetchone()
+        require(row, "no_active_receipt")
+        item, prior = json.loads(row[0]), row[1]
+        path = item["original_path"]
+    else:
+        reason = "operator_archive" if capturing else req["reason"]
+        require(req.get("kind", kind) == kind and isinstance(reason, str) and reason.isprintable()
+                and len(reason) <= 160)
+        path = req["path"]
+        item = dict(id=secrets.token_hex(16), original_path=path, kind=kind,
+                    reason=reason, timestamp=int(time.time()))
+        prior = "failed"
+    name = item["id"] + ".item"
+    with target(agent, path, store) as (parent, leaf, root), ExitStack() as stack:
+        parent_id = identity(os.fstat(parent))
+        if restoring:
+            require(item["root"] == root and item["parent"] == parent_id, "destination_changed")
+            src, old, dst, new = store, name, parent, leaf
+        else:
+            src, old, dst, new = parent, leaf, store, name
+        copying = capturing or prior == "archived"
+        stage = None
+        if copying:
+            temp = stack.enter_context(tempfile.TemporaryDirectory(dir=folder))
+            stage = stack.enter_context(directory(Path(temp)))
+        st, digest = fingerprint(src, old, kind, (stage, "copy") if copying else None)
+        if restoring:
+            require(digest == item["sha256"] and all(item[k] == v for k, v in evidence(st).items()),
+                    "evidence_changed")
+        else:
+            require([req["device"], req["inode"]] == identity(st) and req["ctime_ns"] == st.st_ctime_ns,
+                    "source_changed")
+            item.update(evidence(st), sha256=digest, root=root, parent=parent_id)
+        if copying:
+            copied, copied_hash = fingerprint(stage, "copy", kind)
+            require(digest == copied_hash and all(evidence(copied)[k] == evidence(st)[k]
+                    for k in ("owner", "group", "mode", "mtime_ns")), "copy_changed")
+            if capturing:
+                item.update(evidence(copied), source_identity=identity(st))
+        # A crash or failed post-check leaves a pending record for manual review.
+        pending = req["action"] + "_pending"
+        if restoring:
+            db.execute("UPDATE receipts SET status=? WHERE id=?", (pending, item["id"]))
+        else:
+            db.execute("INSERT INTO receipts VALUES (?,?,?)", (item["id"], pending, json_bytes(item)))
+        try:
+            with target(agent, path, store) as (check, _, current_root):
+                require(current_root == root and identity(os.fstat(check)) == parent_id,
+                        "destination_changed")
+                current = os.stat(old, dir_fd=src, follow_symlinks=False)
+                require(os.path.samestat(st, current) and current.st_ctime_ns == st.st_ctime_ns,
+                        "source_changed")
+                if copying:
+                    src, old, st = stage, "copy", copied
+                move(src, old, dst, new)
+        except (OSError, Denied) as exc:
+            db.execute("UPDATE receipts SET status=? WHERE id=?", (prior, item["id"]))
+            if isinstance(exc, FileExistsError):
+                raise Denied("destination_exists") from None
+            raise
+        os.fsync(dst)
+        os.fsync(src)
+        check, actual = fingerprint(dst, new, kind)
+        require(evidence(st) == evidence(check) and digest == actual, "move_unconfirmed")
+        status = {"archive": "archived", "restore": "restored", "quarantine": "quarantined"}[req["action"]]
+        if restoring:
+            item["restored_at"] = int(time.time())
+        # Pristine copies are reusable. The response identifies the newly published inode.
+        db.execute("UPDATE receipts SET status=?,data=? WHERE id=?",
+                   ("archived" if prior == "archived" else status, json_bytes(item), item["id"]))
+        return dict(item, status=status, **evidence(check))
+
+
+def execute(user, envelope):
+    private_dir(POLICY)
+    path = POLICY / (user + ".json")
+    st = path.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_uid == ADMIN_UID and not st.st_mode & 0o077,
+            "unsafe_policy")
+    policy = json.loads(path.read_bytes())
+    require(policy["owner"] == pwd.getpwnam(user).pw_uid != 0
+            and str(policy["owner"]) == os.environ.get("SUDO_UID"), "wrong_account")
+    agent, req = authenticate(policy, envelope)
+    scope = [user, policy["owner"], policy["universe"], agent["uid"], agent["kind"]]
+    folder = STORE / hashlib.sha256(json_bytes(scope)).hexdigest()
+    private_dir(folder)
+    with directory(folder) as store:
+        fcntl.flock(store, fcntl.LOCK_EX)
+        require(os.path.samestat(st, path.lstat()), "policy_changed")
+        require(abs(int(time.time()) - req["timestamp"]) <= 60, "expired_request")
+        with closing(sqlite3.connect(folder / "journal.db", isolation_level=None)) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS nonces (id TEXT PRIMARY KEY, ts INTEGER)")
+            db.execute("CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, status TEXT, data BLOB)")
+            db.execute("DELETE FROM nonces WHERE ts < ?", (int(time.time()) - 180,))
+            try:
+                db.execute("INSERT INTO nonces VALUES (?,?)", (req["nonce"], req["timestamp"]))
+                if req["action"] in ("restore", "archive"):
+                    approval = req["approval"]
+                    require(approval["expires"] >= int(time.time()), "expired_approval")
+                    signature = base64.b64decode(approval["signature"], validate=True)
+                    db.execute("INSERT INTO nonces VALUES (?,?)", (signature, approval["expires"]))
+            except sqlite3.IntegrityError:
+                raise Denied("replayed_request") from None
+            if req["action"] == "list":
+                rows = db.execute("SELECT data,status FROM receipts "
+                                  "ORDER BY (status IN ('quarantined','archived')) DESC, rowid DESC LIMIT 100")
+                return [dict(item, status=status) for raw, status in rows
+                        if (item := json.loads(raw)) and any(item["original_path"].startswith(r + "/")
+                                                             for r in agent["roots"])]
+            return transfer(db, store, agent, req, folder)
+
+
+def main(args):
+    require(os.geteuid() == 0 and sys.flags.isolated, "requires_isolated_admin")
+    os.umask(0o077)
+    os.chdir("/")
+    signal.alarm(20)
+    if len(args) == 4 and args[0] == "--provision":
+        _, user, universe, data = args
+        require(re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", user))
+        provision(user, universe, json.loads(base64.b64decode(data, validate=True)))
+        return
+    require(args == ["--request"])
+    user = os.environ.get("SUDO_USER", "")
+    require(re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", user), "wrong_account")
+    data = sys.stdin.buffer.read(16385)
+    require(len(data) <= 16384)
+    return execute(user, json.loads(data))
+
+
+if __name__ == "__main__":
+    try:
+        result = main(sys.argv[1:])
+    except Exception as exc:
+        code = str(exc) if isinstance(exc, Denied) else "service_error_or_unconfirmed"
+        print(json.dumps({"ok": False, "error": code}))
+        sys.exit(1)
+    print(json.dumps({"ok": True, "result": result}))

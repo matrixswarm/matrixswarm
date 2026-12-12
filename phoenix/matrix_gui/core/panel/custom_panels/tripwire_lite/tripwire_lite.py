@@ -1,53 +1,42 @@
 # Built by ChatGPT-5.1 + Commander 2025
 import time
 import json
+import re
+import posixpath
+import uuid
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTextEdit,
-    QTableWidget, QTableWidgetItem, QMessageBox, QTabWidget, QDialog, QHeaderView
+    QInputDialog, QAbstractItemView, QTableWidget, QTableWidgetItem, QMessageBox, QTabWidget, QDialog, QHeaderView
 )
-from PyQt6.QtCore import QMetaObject, Q_ARG,pyqtSlot, Qt, QTimer
-from enum import Enum
+from PyQt6.QtCore import pyqtSignal, Qt, QTimer
 
 from matrix_gui.core.panel.custom_panels.interfaces.base_panel_interface import PhoenixPanelInterface
 from matrix_gui.core.class_lib.packet_delivery.packet.standard.command.packet import Packet
 from matrix_gui.core.panel.control_bar import PanelButton
-from matrix_gui.core.event_bus import EventBus
+from matrix_gui.core.panel.quarantine import approve_archive, approve_restore
 from matrix_gui.core.emit_gui_exception_log import emit_gui_exception_log
 
-class MessageBoxType(Enum):
-    INFORMATION = 0
-    WARNING = 1
-
 class TripwireLite(PhoenixPanelInterface):
-
-    cache_panel = True  # keep panel cached like TrendIngest
+    cache_panel = True
+    received = pyqtSignal(str, object)
 
     def __init__(self, session_id, bus=None, node=None, session_window=None):
         super().__init__(session_id, bus, node=node, session_window=session_window)
-
-        self.status_data = ""
+        self.agent_uid = (node or {}).get("universal_id")
+        self.pending = {}
         self._signals_connected = False
-        self._ui_ready = False
+        self.setLayout(self._build_layout())
+        self.received.connect(self._receive)
+        self.timeout = QTimer(self)
+        self.timeout.setInterval(1000)
+        self.timeout.timeout.connect(self._expire)
+        self._timers.append(self.timeout)
+        self._handlers = {
+            name: self._callback(name)
+            for name in ("status_ack", "enforce_ack", "dryrun_ack", "reset_ack", "alerts_rx", "restore_ack", "archive_ack")
+        }
 
-        # Connect signals first
-        self._connect_signals()
-
-        # Build UI first
-        layout = self._build_layout()
-        self.setLayout(layout)
-
-        # Only then request data (safe)
-        self._refresh_status()
-        # Delay alert load until the event loop is idle
-        from PyQt6.QtCore import QTimer
-        QTimer.singleShot(500, self._load_alerts)
-
-        print("[TRIPWIRE_PANEL] Commander Edition panel online.")
-
-    # --------------------------------------------------------------------
-    # UI BUILD
-    # --------------------------------------------------------------------
     def _build_layout(self):
         layout = QVBoxLayout()
 
@@ -99,8 +88,24 @@ class TripwireLite(PhoenixPanelInterface):
         alerts_table_lay = QVBoxLayout()
         alerts_table_tab.setLayout(alerts_table_lay)
 
+        self.journal_status = QLabel()
+        self.journal_status.setWordWrap(True)
+        alerts_table_lay.addWidget(self.journal_status)
         self.alert_table = QTableWidget(0, 5)
+        self.alert_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.alert_table.verticalHeader().hide()
         header = self.alert_table.horizontalHeader()
+        # The native Windows header can paint white behind the Hive theme's light text.
+        header.setStyleSheet("""
+            QHeaderView { margin: 0; padding: 0; border: none; }
+            QHeaderView::section {
+                background-color: #1b1b1d;
+                color: #e0e0e0;
+                border: none;
+                border-bottom: 1px solid #333338;
+                padding: 6px;
+            }
+        """)
         header.setStretchLastSection(True)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.alert_table.setHorizontalHeaderLabels(
@@ -110,494 +115,255 @@ class TripwireLite(PhoenixPanelInterface):
 
         btn_row = QHBoxLayout()
         btn_refresh = QPushButton("Refresh List")
-        btn_refresh.clicked.connect(self._list_alerts)
+        btn_refresh.clicked.connect(lambda: self._list_alerts())
         btn_row.addWidget(btn_refresh)
 
-        btn_restore_all = QPushButton("Restore ALL")
-        btn_restore_all.clicked.connect(self._restore_all)
-        btn_row.addWidget(btn_restore_all)
+        self.page = 0
+        self.prev_page = QPushButton("Previous")
+        self.next_page = QPushButton("Next")
+        self.prev_page.clicked.connect(lambda: self._list_alerts(self.page - 1))
+        self.next_page.clicked.connect(lambda: self._list_alerts(self.page + 1))
+        for button in (self.prev_page, self.next_page):
+            button.setEnabled(False)
+            btn_row.addWidget(button)
 
+        self.archive_button = QPushButton("Archive known-good file…")
+        self.archive_button.clicked.connect(self._archive_file)
+        btn_row.addWidget(self.archive_button)
         alerts_table_lay.addLayout(btn_row)
-
-        self.tabs.addTab(alerts_table_tab, "Alerts")
-
+        self.tabs.addTab(alerts_table_tab, "Quarantine")
         return layout
 
-    def _load_alerts(self):
-        self._send_service_request(
-            "tripwire.guard.list_alerts",
-            {
-                "return_handler": "tripwire_panel.alerts_rx",
-                "session_id": self.session_id,
-            }
+    def _on_show(self):
+        self.roots = []
+        self.archive_button.setEnabled(False)
+        self.timeout.start()
+        self._refresh_status()
+        self._list_alerts()
+
+    def _list_alerts(self, page=0):
+        self.prev_page.setEnabled(False)
+        self.next_page.setEnabled(False)
+        self.alert_table.setRowCount(0)
+        self.journal_status.setText("Loading quarantine receipts…")
+        self._send("list_alerts", "alerts_rx", page=page)
+
+    def _show_receipts(self, content):
+        self.alert_table.setRowCount(0)
+        self.page, pages = content.get("page", 0), content.get("pages", 1)
+        self.prev_page.setEnabled(self.page > 0)
+        self.next_page.setEnabled(self.page + 1 < pages)
+        self.journal_status.setText(
+            f"Page {self.page + 1} of {pages}. "
+            + ("Service receipts and recent failures from this run." if content.get("success") is True
+             else "Quarantine service unavailable. Only recent local failures are shown.")
+            + " Older local quarantine files are outside this journal."
         )
-
-    def _alerts_rx(self, session_id, channel, source, payload, **_):
-
-        try:
-            if session_id != self.session_id:
-                return
-
-            data = payload.get("content", payload)
-            alerts = data.get("alerts", [])
-            self.alert_table.setRowCount(0)
-
-            seen = {}
-            for a in alerts:
-                key = a['path']
-                # Always overwrite, so the latest state wins
-                seen[key] = a
-
-            # Now only loop through unique entries
-            for a in seen.values():
-                row = self.alert_table.rowCount()
-                self.alert_table.insertRow(row)
-
-                ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(a['ts']))
-                self.alert_table.setItem(row, 0, QTableWidgetItem(ts))
-                self.alert_table.setItem(row, 1, QTableWidgetItem(a['path']))
-                self.alert_table.setItem(row, 2, QTableWidgetItem(a['status']))
-                self.alert_table.setRowHeight(row, 42)
-                QMetaObject.invokeMethod(
-                    self,
-                    "_add_alert_buttons",
-                    Qt.ConnectionType.QueuedConnection,
-                    Q_ARG(dict, a),
-                    Q_ARG(int, row)
-                )
-
-        except Exception as e:
-            emit_gui_exception_log("TripwirePanel._alerts_rx", e)
-
-    @pyqtSlot(dict, int)
-    def _add_alert_buttons(self, alert, row):
-
-        # Inspect button
-        btn_ins = QPushButton("Inspect")
-        btn_ins.clicked.connect(lambda _, x=alert: self._inspect_alert(x))
-        self.alert_table.setCellWidget(row, 3, btn_ins)
-
-        status = alert.get("status", "")
-
-        # If quarantined → show Restore
-        if alert.get("status") == "restored":
-            btn_del = QPushButton("Delete")
-            btn_del.setStyleSheet("color: red;")
-            btn_del.clicked.connect(lambda _, x=alert, r=row: self._delete_alert(x, r))
-            self.alert_table.setCellWidget(row, 4, btn_del)
-        else:
-            btn_res = QPushButton("Restore")
-            btn_res.clicked.connect(lambda _, x=alert: self._restore_item(x))
-            self.alert_table.setCellWidget(row, 4, btn_res)
-
-    def _delete_alert_row(self, alert):
-        try:
-            # Loop through the table and find the row with matching path
-            for row in range(self.alert_table.rowCount()):
-                path_item = self.alert_table.item(row, 1)  # Column 1 is Path
-                if path_item and path_item.text() == alert.get("path"):
-                    self.alert_table.removeRow(row)
-                    break  # Stop once deleted
-        except Exception as e:
-            emit_gui_exception_log("TripwirePanel._delete_alert_row", e)
-
-    def _delete_alert(self, alert, row):
-        # Store the row index so we can use it in _delete_ack
-        self._pending_delete_row = row
-        self._send_service_request(
-            "tripwire.guard.delete_alert",
-            {
-                "session_id": self.session_id,
-                "return_handler": "tripwire_panel.delete_ack",
-                "alert_id": alert.get("id"),
-            }
-        )
-
-    def _delete_ack(self, session_id, channel, source, payload, **_):
-        try:
-            if session_id != self.session_id:
-                return
-
-            content = payload.get("content", payload)
-
-            status = content.get("success", False)
-            alert_id = content.get("alert_id", "?")
-
-            msg = (
-                f"🗑 Delete Ack\n"
-                f"Alert ID: {alert_id}\n"
-                f"Status: {'SUCCESS' if status else 'FAILED'}"
-            )
-
-            QTimer.singleShot(0, lambda: QMessageBox.information(self, "Delete", msg))
-
-            # refresh the alerts table safely
-            QTimer.singleShot(0, self._refresh_all_alert_tables)
-
-        except Exception as e:
-            emit_gui_exception_log("TripwirePanel._delete_ack", e)
-
-    def _safe_popup( self, title: str, msg: str,  qbox_type: MessageBoxType = MessageBoxType.INFORMATION):
-        try:
-            if qbox_type == MessageBoxType.WARNING:
-                QMessageBox.warning(self, title, msg)
-            else:
-                QMessageBox.information(self, title, msg)
-        except Exception as e:
-            emit_gui_exception_log("TripwirePanel._safe_popup", e)
-
-    def _restore_item(self, alert):
-        self._send_service_request(
-            "tripwire.guard.restore_item",
-            {
-                "session_id": self.session_id,
-                "return_handler": "tripwire_panel.restore_ack",
-                "original_path": alert.get("path"),
-                "qpath": alert.get("quarantine_path")
-            }
-        )
-
-    def _restore_all(self):
-        self._send_service_request(
-            "tripwire.guard.restore_all",
-            {
-                "session_id": self.session_id,
-                "return_handler": "tripwire_panel.restore_all_ack",
-            }
-        )
-
-    def _inspect_alert(self, alert):
-
-        try:
-            dlg = QDialog(self)
-            dlg.setWindowTitle("Inspect Quarantined File")
-
-            layout = QVBoxLayout(dlg)
-            layout.addWidget(QLabel(f"Original Path:\n{alert['path']}"))
-            layout.addWidget(QLabel(f"Quarantined Path:\n{alert['quarantine_path']}"))
-
-            # Show file contents (safe preview)
+        for item in content.get("alerts", []):
+            if not isinstance(item, dict):
+                continue
             try:
-                with open(alert["quarantine_path"], "r", errors="ignore") as f:
-                    txt = QTextEdit()
-                    txt.setPlainText(f.read())
-                    txt.setReadOnly(True)
-                    layout.addWidget(txt)
-            except:
-                layout.addWidget(QLabel("(Binary or unreadable file)"))
+                timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item["timestamp"]))
+                path, status = item["original_path"], item["status"]
+                if not isinstance(path, str) or not isinstance(status, str):
+                    continue
+            except (KeyError, TypeError, ValueError, OSError, OverflowError):
+                continue
+            row = self.alert_table.rowCount()
+            self.alert_table.insertRow(row)
+            self.alert_table.setRowHeight(row, 42)
+            state = "Known-good archive" if status == "archived" else status
+            for index, value in enumerate((timestamp, path, state)):
+                self.alert_table.setItem(row, index, QTableWidgetItem(value))
+            inspect = QPushButton("Inspect")
+            inspect.clicked.connect(lambda _, rec=item: self._inspect_alert(rec))
+            self.alert_table.setCellWidget(row, 3, inspect)
+            if self._restorable(item) and content.get("success") is True:
+                restore = QPushButton("Restore")
+                restore.clicked.connect(lambda _, rec=item: self._restore_item(rec))
+                self.alert_table.setCellWidget(row, 4, restore)
 
-            close = QPushButton("Close")
-            close.clicked.connect(dlg.accept)
-            layout.addWidget(close)
+    @staticmethod
+    def _restorable(item):
+        return (item.get("status") in ("quarantined", "archived") and item.get("kind") == "file"
+                and isinstance(item.get("id"), str) and re.fullmatch("[0-9a-f]{32}", item["id"])
+                and isinstance(item.get("original_path"), str))
 
-            dlg.exec()
-        except Exception as e:
-            emit_gui_exception_log("TripwirePanel._inspect_alert", e)
+    def _inspect_alert(self, item):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Tripwire record")
+        layout = QVBoxLayout(dialog)
+        text = QTextEdit()
+        text.setReadOnly(True)
+        text.setPlainText(json.dumps(item, indent=2))
+        layout.addWidget(text)
+        dialog.resize(680, 400)
+        dialog.exec()
+        dialog.deleteLater()
 
-    def _restore_ack(self, session_id, channel, source, payload, **_):
+    def _confirm(self, title, text):
+        prompt = QMessageBox(self)
+        prompt.setWindowTitle(title)
+        prompt.setTextFormat(Qt.TextFormat.PlainText)
+        prompt.setIcon(QMessageBox.Icon.Warning)
+        prompt.setText(text)
+        prompt.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        prompt.setDefaultButton(QMessageBox.StandardButton.No)
+        confirmed = prompt.exec() == QMessageBox.StandardButton.Yes
+        prompt.deleteLater()
+        return confirmed and self._signals_connected
+
+    def _archive_file(self):
+        if "archive_ack" in self.pending or not self.roots:
+            return
+        path, ok = QInputDialog.getText(self, "Archive one file", "Absolute path on the server")
+        if not ok:
+            return
+        if (not path.isprintable() or posixpath.normpath(path) != path or len(path) > 2048
+                or not any(path.startswith(root + "/") for root in self.roots)):
+            QMessageBox.warning(self, "Invalid path", "Choose a file under a configured quarantine root.")
+            return
+        if not self._confirm("Create a known-good archive?",
+                             f"Agent {self.agent_uid}\nFile {json.dumps(path)}\n\n"
+                             "The service will copy the current file and leave the original in place. "
+                             "Have you independently verified that this file is clean?"):
+            return
         try:
-            if session_id != self.session_id:
-                return
-            content = payload.get("content", payload)
-            success = content.get("success", False)
-            msg = "✅ File restored successfully!" if success else "❌ Restore failed."
-            QTimer.singleShot(0, lambda: QMessageBox.information(self, "Restore", msg))
-            QTimer.singleShot(0, self._refresh_all_alert_tables)
-        except Exception as e:
-            emit_gui_exception_log("TripwirePanel._restore_all_ack", e)
+            approval = approve_archive(self.agent_uid, path)
+        except Exception:
+            QMessageBox.warning(self, "Archive cancelled", "Check the active deployment and unlocked vault.")
+            return
+        self.archive_button.setEnabled(False)
+        self.journal_status.setText("Awaiting an archive receipt…")
+        self._send("archive", "archive_ack", path=path, approval=approval)
 
-    def _restore_all_ack(self, session_id, channel, source, payload, **_):
+    def _restore_item(self, item):
+        if not self._restorable(item) or "restore_ack" in self.pending:
+            return
+        receipt = item["id"]
+        source = "known-good archive" if item["status"] == "archived" else "quarantined file"
+        confirmed = self._confirm(
+            f"Restore one {source}?",
+            f"Agent {self.agent_uid}\nReceipt {receipt}\nOriginal path {json.dumps(item['original_path'])}\n"
+            f"SHA-256 {item.get('sha256', 'unavailable')}\n\n"
+            "The original path must be vacant. Restoring a malicious file could expose the site. "
+            "Have you verified this file is safe to restore?")
+        if not confirmed:
+            return
         try:
-            if session_id != self.session_id:
-                return
-            content = payload.get("content", payload)
-            restored = content.get("restored", [])
-            msg = f"Restored {len(restored)} items successfully."
-            # Schedule the popup after control returns to Qt’s loop
-            QTimer.singleShot(0, lambda: QMessageBox.information(self, "Restore All", msg))
+            approval = approve_restore(self.agent_uid, receipt)
+        except Exception:
+            QMessageBox.warning(self, "Restore cancelled", "Phoenix could not sign the approval. Check the active deployment and vault.")
+            return
+        self.alert_table.setEnabled(False)
+        self.journal_status.setText("Awaiting a restore receipt…")
+        self._send("restore_item", "restore_ack", receipt_id=receipt, approval=approval)
 
-            # Also delay _load_alerts so it doesn't run inside the same callback stack
-            QTimer.singleShot(0, self._refresh_all_alert_tables)
-        except Exception as e:
-            emit_gui_exception_log("TripwirePanel._restore_all_ack", e)
-
-    # --------------------------------------------------------------------
-    # PANEL BUTTON
-    # --------------------------------------------------------------------
     def get_panel_buttons(self):
         return [
             PanelButton("🛡️", "Tripwire Lite", lambda: self.session_window.show_specialty_panel(self))
         ]
 
-    # --------------------------------------------------------------------
-    # SERVICE REQUEST HELPERS
-    # --------------------------------------------------------------------
-    def _send_service_request(self, service, payload):
-        """Universal proxy method for Tripwire service commands."""
-        try:
-            pk = Packet()
-            pk.set_data({
-                "handler": "cmd_service_request",
-                "ts": time.time(),
-                "content": {
-                    "service": service,
-                    "payload": payload
-                }
-            })
-
-            self.bus.emit(
-                "outbound.message",
-                session_id=self.session_id,
-                channel="outgoing.command",
-                packet=pk
-            )
-        except Exception as e:
-            emit_gui_exception_log("TripwirePanel._send_service_request", e)
-            QMessageBox.critical(self, "Tripwire Error", str(e))
-
-    # --------------------------------------------------------------------
-    # COMMAND: Refresh Status
-    # --------------------------------------------------------------------
     def _refresh_status(self):
-        self._send_service_request(
-            "tripwire.guard.status",
-            {
-                "return_handler": "tripwire_panel.status_ack",
-                "session_id": self.session_id
-            }
-        )
-    # --------------------------------------------------------------------
-    # COMMAND: Toggle Enforce
-    # --------------------------------------------------------------------
+        self._send("status", "status_ack")
+
     def _toggle_enforce(self):
-        self._send_service_request(
-            "tripwire.guard.toggle_enforce",
-            {
-                "return_handler": "tripwire_panel.enforce_ack",
-                "session_id": self.session_id
-            }
-        )
-    # --------------------------------------------------------------------
-    # COMMAND: Toggle Dry-Run
-    # --------------------------------------------------------------------
+        self._send("toggle_enforce", "enforce_ack")
+
     def _toggle_dryrun(self):
-        self._send_service_request(
-            "tripwire.guard.toggle_dry_run",
-            {
-                "return_handler": "tripwire_panel.dryrun_ack",
-                "session_id": self.session_id
-            }
-        )
+        self._send("toggle_dry_run", "dryrun_ack")
 
-    # --------------------------------------------------------------------
-    # COMMAND: Reset Watch Loop
-    # --------------------------------------------------------------------
     def _reset_watches(self):
-        """Tell Tripwire agent to rebuild its inotify watch tree."""
-        self._send_service_request(
-            "tripwire.guard.tripwire_reset",  # real command name in the agent
-            {
-                "return_handler": "tripwire_panel.reset_ack",
-                "session_id": self.session_id
-            }
-        )
-    # --------------------------------------------------------------------
-    # BUS HANDLERS
-    # --------------------------------------------------------------------
-    def _status_ack(self, session_id, channel, source, payload, **_):
-        """Handles Tripwire status updates safely."""
+        self._send("reset", "reset_ack")
+
+    def _send(self, service, callback, **extra):
+        if not self.agent_uid:
+            return
+        token = uuid.uuid4().hex
+        self.pending[callback] = (token, time.monotonic() + 45, extra.get("receipt_id"))
+        payload = dict(extra, target_universal_id=self.agent_uid, session_id=self.session_id,
+                       return_handler="tripwire_panel." + callback, token=token)
+        packet = Packet()
+        packet.set_data({"handler": "cmd_service_request", "ts": time.time(),
+                         "content": {"service": "tripwire.guard." + service, "payload": payload}})
         try:
-            if session_id != self.session_id:
-                return
+            self.bus.emit("outbound.message", session_id=self.session_id,
+                          channel="outgoing.command", packet=packet)
+        except Exception as exc:
+            emit_gui_exception_log("TripwirePanel._send", exc)
+            self._unconfirmed(callback)
 
-            content = payload.get("content", payload)
-            if not content:
-                print("[_status_ack] empty payload")
-                return
+    def _callback(self, name):
+        def callback(session_id, payload=None, **_):
+            if (session_id == self.session_id and isinstance(payload, dict)
+                    and payload.get("verified_sender") == self.agent_uid
+                    and isinstance(payload.get("content"), dict)):
+                self.received.emit(name, payload["content"])
+        return callback
 
-            formatted = json.dumps(content, indent=2)
-
-            QMetaObject.invokeMethod(
-                self,
-                "_apply_status_update",
-                Qt.ConnectionType.QueuedConnection,
-                Q_ARG(str, formatted)
-            )
-
-        except Exception as e:
-            emit_gui_exception_log("TripwirePanel._status_ack", e)
-
-    @pyqtSlot(str)
-    def _apply_status_update(self, formatted: str):
-        """Executes in GUI thread — prevents Qt hang/focus bug."""
-        try:
-            self.status_data = json.loads(formatted)
-
-            if getattr(self, "status_text", None):
-                self.status_text.blockSignals(True)
-                self.status_text.setPlainText(formatted)
-                self.status_text.blockSignals(False)
-
-        except Exception as e:
-            emit_gui_exception_log("TripwirePanel._apply_status_update", e)
-
-    def _enforce_ack(self, session_id, channel, source, payload, **_):
-        """Thread-safe acknowledgment for Enforce toggle."""
-        try:
-
-            content = payload.get("content", payload)
-            if not content:
-                return
-
-            if session_id != self.session_id:
-                return
-
-            enforce_state = bool(content.get("enforce", False))
-
-            self.status_data = content
-            formatted = json.dumps(content, indent=2)
-
-            # -- GUI updates must be queued to main thread --
-            if hasattr(self, "status_text"):
-                QMetaObject.invokeMethod(
-                    self.status_text,
-                    "setPlainText",
-                    Qt.ConnectionType.QueuedConnection,
-                    Q_ARG(str, formatted)
-                )
-
-
-            # Show popup safely
-            QMetaObject.invokeMethod(
-                self,
-                "_show_enforce_msg",
-                Qt.ConnectionType.QueuedConnection,
-                Q_ARG(bool, enforce_state)
-            )
-
-        except Exception as e:
-            emit_gui_exception_log("TripwireLite._enforce_ack", e)
-
-    @pyqtSlot(bool)
-    def _show_enforce_msg(self, enforce_state):
-        msg = f"🛡 Enforcement is now {'ENABLED' if enforce_state else 'DISABLED'}"
-        if msg.strip():
-            QMessageBox.information(self, "Enforce Mode", msg)
-
-    def _dryrun_ack(self, session_id, channel, source, payload, **_):
-        """Thread-safe acknowledgment for Dry-Run toggle."""
-        try:
-            content = payload.get("content", payload)
-            if not content:
-                return
-
-            if session_id != self.session_id:
-                return
-
-            dry_run_state = bool(content.get("dry_run", False))
-
-            self.status_data = content
-            formatted = json.dumps(content, indent=2)
-
-            # -- GUI updates must be queued to main thread --
-            if hasattr(self, "status_text"):
-                QMetaObject.invokeMethod(
-                    self.status_text,
-                    "setPlainText",
-                    Qt.ConnectionType.QueuedConnection,
-                    Q_ARG(str, formatted)
-                )
-
-            # GUI popup (safe)
-            QMetaObject.invokeMethod(
-                self,
-                "_show_dryrun_msg",
-                Qt.ConnectionType.QueuedConnection,
-                Q_ARG(bool, dry_run_state)
-            )
-
-        except Exception as e:
-            emit_gui_exception_log("TripwireLite._dryrun_ack", e)
-
-    @pyqtSlot(bool)
-    def _show_dryrun_msg(self, dry_run_state):
-
-        msg = f"Dry-Run mode is now {'ENABLED' if dry_run_state else 'DISABLED'}"
-        if msg.strip():  # guard ensures non-empty text
-            QMessageBox.information(self, "Dry-Run Mode", msg)
-
-    def _reset_ack(self, session_id, channel, source, payload, **_):
-        """Confirmation callback after Tripwire rebuilds its watchers."""
-        try:
-            if session_id != self.session_id:
-                return
-
-            QMessageBox.information(
-                self,
-                "Tripwire",
-                "✅ Tripwire watchers successfully reset.\nThe agent has rebuilt all inotify paths."
-            )
-
-            # optionally refresh status to verify it’s alive
+    def _receive(self, name, content):
+        pending = self.pending.get(name)
+        if (not self._signals_connected or not pending or content.get("token") != pending[0]
+                or (name == "restore_ack" and content.get("receipt_id") != pending[2])):
+            return
+        self.pending.pop(name)
+        if name == "alerts_rx":
+            self._show_receipts(content)
+        elif name == "restore_ack":
+            self.alert_table.setEnabled(True)
+            self._list_alerts()
+            if content.get("success") is True:
+                QMessageBox.information(self, "Tripwire", "The service confirmed this restore.")
+            else:
+                QMessageBox.warning(self, "Tripwire", "Restore unconfirmed. Check the latest service receipts.")
+        elif name == "archive_ack":
+            self.archive_button.setEnabled(bool(self.roots))
+            self._list_alerts()
+            if content.get("success") is True:
+                QMessageBox.information(self, "Tripwire", "The service confirmed this archive.")
+            else:
+                QMessageBox.warning(self, "Tripwire", "Archive unconfirmed. Check the service receipts.")
+        elif name == "status_ack":
+            roots = content.get("quarantine_roots")
+            self.roots = [r for r in roots if isinstance(r, str)] if isinstance(roots, list) else []
+            self.archive_button.setEnabled(bool(self.roots) and "archive_ack" not in self.pending)
+            self.status_text.setPlainText(json.dumps({k:v for k,v in content.items() if k != "token"}, indent=2))
+        else:
             self._refresh_status()
 
-        except Exception as e:
-            emit_gui_exception_log("TripwireLite._reset_ack", e)
+    def _expire(self):
+        for name, (_, deadline, _) in list(self.pending.items()):
+            if time.monotonic() >= deadline:
+                self._unconfirmed(name)
 
-    def _list_alerts(self):
-        """Request the list of quarantined files from Tripwire."""
-        self._send_service_request(
-            "tripwire.guard.list_alerts",
-            {
-                "return_handler": "tripwire_panel.alerts_rx",
-                "session_id": self.session_id
-            }
-        )
+    def _unconfirmed(self, name):
+        self.pending.pop(name, None)
+        if name in ("alerts_rx", "restore_ack", "archive_ack"):
+            self.archive_button.setEnabled(bool(self.roots) and "archive_ack" not in self.pending)
+            self.alert_table.setEnabled(True)
+            self.alert_table.setRowCount(0)
+            self.journal_status.setText("No confirmation. Refresh the list to check the current state.")
+        else:
+            self.status_text.setPlainText("No confirmation. Refresh status before changing settings.")
 
-    def _refresh_all_alert_tables(self):
-        self._load_alerts()
-        self._list_alerts()
-
-    # --------------------------------------------------------------------
-    # CONNECT SIGNALS
-    # --------------------------------------------------------------------
     def on_deployment_updated(self, deployment):
-        pass
+        self.pending.clear()
+        self.alert_table.setRowCount(0)
+        self.alert_table.setEnabled(True)
+        if self._signals_connected:
+            self._on_show()
 
     def _connect_signals(self):
-        try:
-            if not self._signals_connected:
-
-                self.bus.on("inbound.verified.tripwire_panel.status_ack", self._status_ack)
-                self.bus.on("inbound.verified.tripwire_panel.enforce_ack", self._enforce_ack)
-                self.bus.on("inbound.verified.tripwire_panel.dryrun_ack", self._dryrun_ack)
-                self.bus.on("inbound.verified.tripwire_panel.reset_ack", self._reset_ack)
-                self.bus.on("inbound.verified.tripwire_panel.alerts_rx", self._alerts_rx)
-                self.bus.on("inbound.verified.tripwire_panel.restore_ack", self._restore_ack)
-                self.bus.on("inbound.verified.tripwire_panel.restore_all_ack", self._restore_all_ack)
-                self.bus.on("inbound.verified.tripwire_panel.delete_ack", self._delete_ack)
-                self._signals_connected = True
-
-        except Exception as e:
-            emit_gui_exception_log("CryptoAlert._connect_signals", e)
+        if not self._signals_connected:
+            for name, handler in self._handlers.items():
+                self.bus.on("inbound.verified.tripwire_panel." + name, handler)
+            self._signals_connected = True
 
     def _disconnect_signals(self):
-        pass
-
-    def _on_close(self):
-
-        try:
-            if self._signals_connected:
-
-                self.bus.off("inbound.verified.tripwire_panel.status_ack", self._status_ack)
-                self.bus.off("inbound.verified.tripwire_panel.enforce_ack", self._enforce_ack)
-                self.bus.off("inbound.verified.tripwire_panel.dryrun_ack", self._dryrun_ack)
-                self.bus.off("inbound.verified.tripwire_panel.reset_ack", self._reset_ack)
-                self.bus.off("inbound.verified.tripwire_panel.alerts_rx", self._alerts_rx)
-                self.bus.off("inbound.verified.tripwire_panel.restore_ack", self._restore_ack)
-                self.bus.off("inbound.verified.tripwire_panel.restore_all_ack", self._restore_all_ack)
-                self.bus.off("inbound.verified.tripwire_panel.delete_ack", self._delete_ack)
-                self._signals_connected = False
-
-        except Exception as e:
-            emit_gui_exception_log("CryptoAlert._disconnect_signals", e)
+        if self._signals_connected:
+            self._signals_connected = False
+            self.timeout.stop()
+            self.pending.clear()
+            self.alert_table.setEnabled(True)
+            for name, handler in self._handlers.items():
+                self.bus.off("inbound.verified.tripwire_panel." + name, handler)

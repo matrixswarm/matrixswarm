@@ -14,6 +14,7 @@ from .agent_root_validator import AgentRootValidator
 from .dialog.railgun import RailgunDialog
 from matrix_gui.modules.vault.services.vault_core_singleton import VaultCoreSingleton
 from matrix_gui.modules.railgun.remote_shell import derive_runtime_capabilities
+from matrix_gui.modules.railgun.quarantine_approval import approve_quarantine
 from matrix_gui.modules.railgun.deployment_cleanup import prepare_cleanup
 
 class Deploy():
@@ -51,6 +52,12 @@ class Deploy():
             opts["runtime_capabilities"] = derive_runtime_capabilities(
                 directive_staging.get("agents", {})
             )
+            if not approve_quarantine(
+                parent_dialog, opts["runtime_capabilities"],
+                host=(opts.get("railgun_target") or {}).get("host", ""),
+                universe=opts["universe"], linux_user=opts["linux_user"],
+            ):
+                return False
 
             # Resolve saved source directories first, then collect missing agents.
             clown_car = bool(opts.get("clown_car", False))

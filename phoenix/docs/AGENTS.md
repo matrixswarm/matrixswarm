@@ -37,6 +37,7 @@ This library provides documentation for the pre-built agents included with Matri
 | **`scavenger`** | Automatically cleans up the directories of dead or tombstoned agents. | `[Details](./agents/scavenger.md)` |
 | **`sentinel`** | A high-availability watchdog that resurrects critical agents (like Matrix) if they fail. | `[Details](./agents/sentinel.md)` |
 | **`tripwire_lite`** | Monitors critical filesystem paths for changes. | `[Details](./agents/tripwire_lite.md)` |
+| **`wordpress_plugin_guard`** | Checks plugin integrity and manages quarantine and recovery. | [Details](./agents/wordpress_plugin_guard.md) |
 
 ### Forensic Intelligence
 | Agent Name | Purpose | Link |

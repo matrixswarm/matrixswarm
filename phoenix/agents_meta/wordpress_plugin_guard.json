@@ -30,8 +30,8 @@
             ]
         },
         "plugin_dir": "/var/www/html/wordpress/wp-content/plugins",
-        "snapshot_root": "/opt/swarm/guard/snapshots",
-        "quarantine_dir": "/opt/quarantine/wp_plugins",
+        "snapshot_root": "",
+        "quarantine_service": false,
         "enforce": false,
         "interval": 15,
         "restart_php_after_quarantine": false,
@@ -48,8 +48,8 @@
                     "plugin.guard.enforce@cmd_enforce",
                     "plugin.guard.restore_plugin@cmd_restore_plugin",
                     "plugin.guard.block@cmd_toggle_block",
-                    "plugin.guard.quarantine@cmd_quarantine_plugin",
-                    "plugin.guard.delete_quarantined@cmd_delete_quarantined_plugin"
+                    "plugin.guard.archive@cmd_archive_plugin",
+                    "plugin.guard.quarantine@cmd_quarantine_plugin"
                 ],
                 "scope": [
                     "parent",

@@ -1,66 +1,70 @@
-#### This document was architected in collaboration with the swarm's designated AI construct, Gemini. 
-#### Its purpose is to translate the core logic of the swarm into a comprehensible format for human operators.
+# Tripwire Lite
 
-# Agent Reference: Tripwire Lite
+Tripwire Lite watches Linux filesystem events with inotify. A file matches when
+its extension is suspicious or when it has a nonempty extension outside a
+configured allowlist. Review both extension lists before enabling enforcement.
+An ordinary deployment of PHP files can trigger the same rules as an intrusion.
 
-The `tripwire_lite` agent acts as a real-time file integrity monitor. It uses the `inotify` library to watch specified directories and logs any changes, creations, or deletions that occur within them. This makes it an essential tool for security and for monitoring critical application code for unauthorized changes.
+## Set permissions in Phoenix
 
----
-## How it Works
+1. In **Watch Paths**, select readable directories and choose whether to watch
+   subdirectories. Directory watches are sufficient to detect new files. Use
+   `watch_files` only where the agent also has file read permission.
+2. Begin with **Dry run** on. With **Enforce** off, Tripwire logs detections.
+   With **Enforce** on, dry runs also send alerts.
+3. In **Quarantine permissions**, enter one approved absolute directory per line.
+   Choose the narrowest required subtree of `/sites/<site>/public_html` or
+   `/var/www/<site>`. An empty list requests no permission. Watch paths and
+   historical storage settings never grant permission to move files.
+4. Save and redeploy with Railgun. Review each requested directory and the
+   Tripwire agent ID before accepting. Existing workspaces with the individual
+   restore role acquire the archive role when you save the updated editor.
+5. Check **Refresh Status**. To quarantine matching files automatically,
+   enable **Enforce** and turn **Dry run** off. Watches outside approved
+   roots stay in detection mode. An attempted quarantine without a working
+   service or grant raises a critical `quarantine_failed` alert. Failure alerts
+   have their own cooldown. Cooldowns limit notifications only.
 
-The agent initializes the `inotify` adapter and adds a "watch" on a list of directories. It then enters a continuous loop, listening for filesystem events. When an event occurs (like a file being modified or deleted), it logs the event type and the full path of the affected file. To prevent log spam, it has a 60-second cooldown period for reporting events on the same file path.
+For example, this configuration requests monitoring alone. Add
+`/var/www/blog/uploads` to `quarantine_roots` only after reviewing the rules.
 
----
-## Configuration
-
-To use the `tripwire_lite` agent, add it to your directive. You can customize the directories it watches through the `config` block.
-
-**Configurable Options:**
-
-* **`watch_paths`**: A list of directory paths (relative to the `SITE_ROOT`) that the agent should monitor. If not provided, it defaults to monitoring key swarm directories like `agent`, `core`, and `boot_directives`.
-
-### Quarantine storage
-
-Leave `quarantine_root` empty or omit it to use
-`<agent static_comm_path_resolved>/quarantine`, beside the agent's logs and alert
-history. The directory is scoped to the universe boot and agent and is writable
-by the swarm's service account. New directories use owner-only permissions.
-
-Existing directives containing the former default `/matrix/quarantine` also
-resolve to automatic storage. The resolved path is logged at initialization and
-included in the status response. Existing files at the former path stay there.
-Other configured paths are used as supplied and require suitable permissions.
-
-Dry-run and detect-only modes do not create the directory. Active enforcement
-also requires permission to move files out of the watched source directories.
-Tripwire ignores its own quarantine directory to avoid processing moved files
-again. An initialization failure stops startup and reports the original error.
-
-### Example Directive
-
-This directive launches a `tripwire_lite` agent to monitor the `/var/www` and `/etc/nginx` directories.
-
-```python
-# /boot_directives/tripwire_demo.py
-
-matrix_directive = {
-    "universal_id": "matrix",
-    "name": "matrix",
-    "children": [
-        {
-            "universal_id": "tripwire-1",
-            "name": "tripwire_lite",
-            "config": {
-                "watch_paths": [
-                    "/var/www",
-                    "/etc/nginx"
-                ]
-            }
-        }
-    ]
+```json
+{
+  "watch_paths": [
+    {"path": "/var/www/blog/uploads", "recursive": true, "watch_dirs": true, "watch_files": false}
+  ],
+  "quarantine_roots": [],
+  "suspicious_extensions": [".php", ".phtml"],
+  "dry_run": true,
+  "enforce": true
 }
 ```
-### Launch Command:
 
-python3 site_ops/site_boot.py --universe security --directive tripwire_demo
+## Review, archive and restore
 
+The **Quarantine** tab displays service receipts and up to 20 recent local
+failures from the current agent run. **Inspect** shows metadata including
+the original path and the service digest. Failed or pending operations are
+ineligible for restore. If the service times out, refresh before acting again.
+
+Use **Archive known-good file** only after independently verifying the file.
+Enter the absolute server path and explicitly confirm the capture. The service
+copies the existing file under the approved root and leaves the original in
+place. The archive label reflects the operator's judgment. Capture is manual.
+
+**Restore** operates on one receipt at a time. Check the original path,
+digest, and file provenance before confirming. Phoenix signs the approval.
+The service refuses to overwrite an existing destination. Restoring a
+quarantined file consumes its active receipt. A known-good archive remains
+available for later restores. New writes still trigger monitoring.
+
+The administrator-owned service requires the approved directory and quarantine
+storage to be on the same mount. The swarm account needs no general write access
+to the site. Old `quarantine_root` directories and historical alert files remain
+in place and are outside this service journal. Manage these separately as an
+administrator.
+
+The panel pages through up to 100 service receipts, with active items first.
+Older records remain on the server. Review [server storage and limits](./wordpress_plugin_guard.md#server-storage-and-limits)
+before enabling the service. A local archive shares the site's server and needs
+an independent backup.

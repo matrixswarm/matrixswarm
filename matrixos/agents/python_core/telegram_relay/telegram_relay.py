@@ -13,13 +13,14 @@ import requests
 from Crypto.PublicKey import RSA
 
 from core.python_core.boot_agent import BootAgent
+from core.python_core.mixin.alert_gateway import AlertGatewayMixin
 from core.python_core.class_lib.packet_delivery.utility.encryption.utility.identity import IdentityObject
 from core.python_core.class_lib.packet_delivery.utility.security.packet_security import wrap_packet_securely
 from core.python_core.utils.crypto_utils import pem_fix
 from core.python_core.utils.swarm_sleep import interruptible_sleep
 
 
-class Agent(BootAgent):
+class Agent(AlertGatewayMixin, BootAgent):
     """Relay swarm alerts to Telegram with optional signed payload encryption."""
 
     ENCRYPTED_ALERT_MARKER = "MATRIXSWARM-ENCRYPTED-ALERT-V1"
@@ -32,7 +33,7 @@ class Agent(BootAgent):
 
         self.token = telegram.get("bot_token")
         self.chat_id = telegram.get("chat_id")
-        self.alerts_enabled = bool(config.get("alerts_enabled", True))
+        self.init_alert_gateway(config)
         self.encrypt_alerts = bool(config.get("encrypt_alerts", False))
         self.packet_ttl = int(config.get("packet_ttl") or 3600)
         self._serial_num = self.tree_node.get("serial")
@@ -142,14 +143,14 @@ class Agent(BootAgent):
 
     def worker(self, config: dict = None, identity: IdentityObject = None):
         self._emit_beacon()  # patrol beacon
-        interruptible_sleep(self, 20)
+        self.handle_gateway_config(config, identity)
+        interruptible_sleep(self, 2)
 
     def worker_post(self):
         self.log("[TELEGRAM] Relay shutting down. No more echoes for now.")
 
     def cmd_send_alert_msg(self, content, packet, identity:IdentityObject = None):
-        if not getattr(self, "alerts_enabled", True):
-            self.log("[TELEGRAM] Alert delivery is disabled.", level="INFO")
+        if not self.admit_alert(identity):
             return
 
         try:
@@ -197,15 +198,12 @@ class Agent(BootAgent):
                 if data.get("ok"):
                     self.log("[TELEGRAM] ✅ Message delivered successfully.")
                     return True
-                else:
-                    self.log(f"[TELEGRAM][ERROR] API error: {data}")
+                self.log("[TELEGRAM][ERROR] Telegram rejected the message.")
             else:
-                body = resp.text.strip()
-                if len(body) > 200:
-                    body = body[:200] + "...[truncated]"
-                self.log(f"[TELEGRAM][ERROR] HTTP {resp.status_code} → {body}")
+                self.log(f"[TELEGRAM][ERROR] HTTP {resp.status_code}")
         except Exception as e:
-            self.log(f"[TELEGRAM][ERROR] Telegram delivery exception: {e}")
+            # Request exceptions can contain the bot token in the URL.
+            self.log(f"[TELEGRAM][ERROR] Telegram delivery failed ({type(e).__name__}).")
         return False
 
 def on_alarm(self, payload):

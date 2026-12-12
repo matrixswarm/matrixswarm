@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 import tempfile
 import time
 import unittest
@@ -20,13 +21,16 @@ from unittest.mock import Mock, patch
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "matrixos/agents/python_core/wordpress_plugin_guard/wordpress_plugin_guard.py"
+sys.path.insert(0, str(SOURCE.parents[3]))
+from core.python_core.quarantine_client import receipt_page
+
 tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
 helper_names = {"_serialize_manifest", "_safe_component", "_safe_child", "_raise_walk_error", "_atomic_write_json", "_reject_linked_tree", "_read_baseline"}
 helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in helper_names]
 agent = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Agent")
-method_names = {"_ensure_dir", "_safe_write", "_snapshot_plugin", "_snapshot_all_plugins", "_manifest_path", "_load_manifest", "_save_manifest", "_begin_approval", "_finish_approval", "_normalize_folder_name", "_register_plugin", "_sha256_file", "cmd_snapshot_plugin", "cmd_snapshot_untracked", "cmd_restore_plugin", "_cmd_list_alert_status"}
+method_names = {"_ensure_dir", "_safe_write", "_snapshot_plugin", "_snapshot_all_plugins", "_manifest_path", "_load_manifest", "_save_manifest", "_begin_approval", "_finish_approval", "_normalize_folder_name", "_register_plugin", "_sha256_file", "cmd_snapshot_plugin", "cmd_snapshot_untracked", "_cmd_list_alert_status"}
 methods = [node for node in agent.body if isinstance(node, ast.FunctionDef) and node.name in method_names]
-scope = {"wraps": wraps, "fcntl": fcntl, "os": os, "json": json, "hashlib": hashlib, "stat": stat, "tempfile": tempfile, "time": time, "shutil": shutil}
+scope = {"receipt_page": receipt_page, "_panel_command": lambda fn: fn, "wraps": wraps, "fcntl": fcntl, "os": os, "json": json, "hashlib": hashlib, "stat": stat, "tempfile": tempfile, "time": time, "shutil": shutil}
 exec(compile(ast.Module(body=helpers + methods, type_ignores=[]), str(SOURCE), "exec"), scope)
 
 
@@ -56,13 +60,12 @@ class Guard:
     _sha256_file = scope["_sha256_file"]
     cmd_snapshot_plugin = scope["cmd_snapshot_plugin"]
     cmd_snapshot_untracked = scope["cmd_snapshot_untracked"]
-    cmd_restore_plugin = scope["cmd_restore_plugin"]
 
     def __init__(self, root):
         self._manifest_lock = threading.RLock()
         self.plugin_dir = str(root / "plugins")
         self.snapshot_root = str(root / "snapshots")
-        self.quarantine_dir = str(root / "quarantine")
+        self.quarantine_client = Mock(configured=False)
         self.site_id = "site1"
         self.read_only = False
         self.enforce = False
@@ -286,26 +289,6 @@ class WordpressWriteFailureTests(unittest.TestCase):
         result = self.guard.broadcast.call_args.args[0]
         self.assertEqual(result["approved_plugins"], [])
         self.assertEqual(set(result["skipped_plugins"]), {"example_1", "example_2"})
-
-    def test_restore_failure_after_move_keeps_pending_approval(self):
-        shutil.rmtree(self.plugin)
-        source = self.root / "quarantine" / "example_123"
-        source.mkdir(parents=True)
-        (source / "plugin.php").write_text("fixture", encoding="utf-8")
-        write = scope["_atomic_write_json"]
-        manifest_writes = 0
-        def fail_finish(path, payload):
-            nonlocal manifest_writes
-            if Path(path).name == ".manifest.json":
-                manifest_writes += 1
-                if manifest_writes == 2:
-                    raise PermissionError("denied")
-            return write(path, payload)
-        with patch.dict(scope, {"_atomic_write_json": fail_finish}):
-            self.guard.cmd_restore_plugin(None, {"content": {"plugin": "example_123"}})
-        self.assertTrue(self.plugin.exists())
-        self.assertEqual(self.guard._load_manifest()["pending_approvals"], {"example": "example"})
-        self.assertFalse(any("Auto-trusted" in str(args) for args, _ in self.guard.logs))
 
     def test_other_manifest_operation_waits_for_approval_transaction(self):
         started, proceed, second_done = threading.Event(), threading.Event(), threading.Event()

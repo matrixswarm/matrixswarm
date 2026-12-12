@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 import stat
 import shutil
+import re
+import sys
 import tempfile
 import time
 import unittest
@@ -20,13 +22,16 @@ from unittest.mock import Mock, patch
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "matrixos/agents/python_core/wordpress_plugin_guard/wordpress_plugin_guard.py"
+sys.path.insert(0, str(SOURCE.parents[3]))
+from core.python_core.quarantine_client import receipt_page
+
 tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
 helper_names = {"_serialize_manifest", "_safe_component", "_safe_child", "_raise_walk_error", "_read_baseline", "_reject_linked_tree"}
 helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in helper_names]
 agent = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Agent")
-method_names = {"_normalize_folder_name", "_sha256_file", "_compare_plugin", "_scan_plugins", "_cmd_list_alert_status"}
+method_names = {"_receipts", "_normalize_folder_name", "_sha256_file", "_compare_plugin", "_scan_plugins", "_cmd_list_alert_status"}
 methods = [node for node in agent.body if isinstance(node, ast.FunctionDef) and node.name in method_names]
-scope = {"wraps": wraps, "fcntl": fcntl, "os": os, "json": json, "hashlib": hashlib, "stat": stat, "time": time, "shutil": shutil}
+scope = {"receipt_page": receipt_page, "re": re, "wraps": wraps, "fcntl": fcntl, "os": os, "json": json, "hashlib": hashlib, "stat": stat, "time": time, "shutil": shutil}
 exec(compile(ast.Module(body=helpers + methods, type_ignores=[]), str(SOURCE), "exec"), scope)
 
 
@@ -34,6 +39,7 @@ class Guard:
     _normalize_folder_name = scope["_normalize_folder_name"]
     _sha256_file = scope["_sha256_file"]
     _compare_plugin = scope["_compare_plugin"]
+    _receipts = scope["_receipts"]
     _scan_plugins = scope["_scan_plugins"]
     _cmd_list_alert_status = scope["_cmd_list_alert_status"]
 
@@ -41,7 +47,7 @@ class Guard:
         self._manifest_lock = threading.RLock()
         self.plugin_dir = str(root / "plugins")
         self.snapshot_root = str(root / "snapshots")
-        self.quarantine_dir = str(root / "quarantine")
+        self.quarantine_client = Mock(configured=False)
         self.site_id = "site1"
         self.block_new = False
         self.enforce = False
@@ -164,6 +170,36 @@ class WordpressIntegrityStatusTests(unittest.TestCase):
         self.guard._cmd_list_alert_status()
         self.assertEqual(set(self.guard.output["tracked_alerts"]), {"example_1", "example_2"})
         self.assertEqual(self.guard.output["tracked_clean"], [])
+
+    def test_missing_baseline_prevents_automatic_containment(self):
+        path = self.add_tracked("healthy")
+        (self.root / "snapshots/site1/healthy.json").unlink()
+        self.guard.enforce = True
+        self.guard._scan_plugins()
+        self.guard._quarantine.assert_not_called()
+        self.assertTrue(path.exists())
+        self.assertIn("unsafe_baseline", [a["action"] for a in self.guard.alerts])
+
+    def test_missing_plugin_retains_approved_baseline(self):
+        shutil.rmtree(self.add_tracked("healthy"))
+        self.guard._scan_plugins()
+        self.assertIn("healthy", self.guard.manifest["tracked_plugins"])
+
+    def test_status_separates_archived_plugins_and_reports_unavailable_journal(self):
+        client = self.guard.quarantine_client
+        client.configured = True
+        item = {"original_path": str(self.root / "plugins/example"), "kind": "plugin", "timestamp": 100}
+        client.list_items.return_value = [
+            dict(item, status="archived", id="a"*32), dict(item, status="quarantined", id="b"*32),
+            dict(item, status="restored", id="c"*32), dict(item, status="archived", id="d"*32, kind="file")
+        ]
+        self.guard._cmd_list_alert_status()
+        self.assertTrue(self.guard.output["quarantine_available"])
+        self.assertEqual([r["id"] for r in self.guard.output["archived_plugins"]], ["a"*32])
+        self.assertEqual([r["id"] for r in self.guard.output["quarantined_plugins"]], ["b"*32])
+        client.list_items.side_effect = PermissionError("denied")
+        self.guard._cmd_list_alert_status()
+        self.assertFalse(self.guard.output["quarantine_available"])
 
     def test_invalid_approval_metadata_is_an_alert(self):
         self.add_tracked("healthy")

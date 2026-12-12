@@ -202,6 +202,20 @@ class RailgunInstallTests(unittest.TestCase):
             if "/" in directory:
                 self.assertLess(dirs.index(directory.rsplit("/", 1)[0]), dirs.index(directory))
 
+    def test_quarantine_helper_and_dependencies_are_in_matrixos_install(self):
+        worker = self.worker()
+        worker.local_src = str(ROOT / "matrixos")
+        _, files = worker._build_upload_plan()
+        plan = {relative: Path(local) for local, relative, _ in files}
+        self.assertIn("scripts/matrix-quarantine", plan)
+        self.assertIn("core/python_core/quarantine_client.py", plan)
+        self.assertIn("pycryptodome==", plan["requirements.txt"].read_text(encoding="utf-8"))
+        for script in (worker._generate_installer("/tmp/test", worker.mode, "skip"),
+                       worker._generate_github_installer("create")):
+            self.assertRegex(script, r"for runtime_dir in [^;]+scripts[^;]*; do")
+            self.assertIn('"$SRC_DIR/$runtime_dir/" "$TARGET/$runtime_dir/"', script)
+            self.assertIn('pip install -r "$TARGET/requirements.txt"', script)
+
     def test_environment_files_never_enter_upload_even_in_flat_script_folders(self):
         expected = {"scripts/matrixd", "agents/worker/worker.py", "requirements.txt"}
         for relative in expected:

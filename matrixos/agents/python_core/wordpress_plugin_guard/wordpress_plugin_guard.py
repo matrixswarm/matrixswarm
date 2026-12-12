@@ -4,7 +4,7 @@ import os
 sys.path.insert(0, os.getenv("SITE_ROOT"))
 sys.path.insert(0, os.getenv("AGENT_PATH"))
 import hashlib
-import shutil
+import re
 import json
 import stat
 import tempfile
@@ -16,6 +16,8 @@ try:
 except ImportError:  # Windows test environments; MatrixOS runs on Linux.
     fcntl = None
 from core.python_core.boot_agent import BootAgent
+from core.python_core.quarantine_client import QuarantineClient, receipt_page
+from core.python_core.class_lib.packet_delivery.utility.encryption.utility.identity import IdentityObject
 from core.python_core.utils.swarm_sleep import interruptible_sleep
 from core.python_core.utils.crypto_utils import pem_fix
 from Crypto.PublicKey import RSA
@@ -27,6 +29,43 @@ def _safe_component(value):
             or "/" in value or "\\" in value or any(ord(c) < 32 for c in value)):
         raise ValueError("Invalid plugin or site name")
     return value
+
+
+def _panel_command(method):
+    """Only accept a verified request routed by Matrix to this guard instance."""
+    @wraps(method)
+    def checked(self, content, packet, identity=None):
+        if not (isinstance(content, dict) and isinstance(packet, dict) and content == packet.get("content")
+                and content.get("target_universal_id") == self.command_line_args["universal_id"]
+                and isinstance(content.get("session_id"), str) and content["session_id"]
+                and isinstance(content.get("token"), str) and content["token"]
+                and content.get("return_handler", "plugin_guard.panel.update") == "plugin_guard.panel.update"
+                and isinstance(identity, IdentityObject) and identity.has_verified_identity()
+                and identity.get_sender_uid() == self.get_matrix_universal_id()):
+            self.log("[PLUGIN-GUARD] Rejected unverified or misdirected panel request.", level="WARN")
+            return
+        if self.read_only and method.__name__ not in ("cmd_list_alert_status", "cmd_list_plugins"):
+            self._broadcast_output({"operation": "read_only", "success": False},
+                                   session_id=content["session_id"], token=content["token"])
+            return
+        return method(self, content, packet, identity)
+    return checked
+
+
+def _snapshot_root(cfg, site_id, static_dir):
+    """Never silently replace an existing or inaccessible legacy baseline."""
+    root = cfg.get("snapshot_root")
+    if root:
+        return root
+    legacy = "/opt/swarm/guard/snapshots"
+    default = os.path.join(static_dir, "wordpress_snapshots")
+    for candidate in (default, legacy):
+        try:
+            os.lstat(os.path.join(candidate, site_id))
+        except FileNotFoundError:
+            continue
+        return candidate
+    return default
 
 
 def _serialize_manifest(method):
@@ -146,19 +185,19 @@ class Agent(BootAgent):
        * **Missing Plugins:** Tracked plugins that have been removed from disk.
     3.  **Enforcement:**
        * **Quarantine:** Moves untracked/modified plugins to a dedicated quarantine directory if 'enforce' is enabled.
-       * **Block-New:** Aggressively deletes untracked plugins immediately if 'block_new' is enabled.
+       * **Block-New:** Quarantines untracked plugins if 'block_new' is enabled.
     4.  **Communication:** Dispatches general alerts and responds to GUI panel RPC commands with encrypted and signed status updates.
 
     **Configuration Context (from `config` section):**
     -   **`plugin_dir`**: `/var/www/html/wordpress/wp-content/plugins` (The directory to monitor).
-    -   **`quarantine_dir`**: `/opt/quarantine/wp_plugins` (Path for moved plugins).
-    -   **`snapshot_root`**: `/opt/swarm/guard/snapshots` (Root for storing baseline manifests).
+    -   **`quarantine_service`**: Enable administrator-managed quarantine via Railgun.
+    -   **`snapshot_root`**: Optional root for baseline manifests (defaults to agent static storage).
     -   **`enforce`**: `False` (Initial state of the automatic quarantine feature).
     -   **`interval`**: `15` (Time in seconds between integrity scans).
     -   **`alert_to_role`**: `hive.alert` (Role for agents receiving critical alerts).
     -   **RPC Services Handled:** `snapshot`, `status`, `list_plugins`, `snapshot_plugin`,
        `snapshot_untracked`, `disapprove_plugin`, `enforce`, `restore_plugin`, `block`,
-       `quarantine`, and `delete_quarantined`.
+       `archive`, and `quarantine`.
     """
     def __init__(self):
         super().__init__()
@@ -172,9 +211,12 @@ class Agent(BootAgent):
 
             # Configurable paths
             self.plugin_dir = cfg.get("plugin_dir", "/var/www/html/wp-content/plugins")
-            self.snapshot_root = cfg.get("snapshot_root", "/opt/swarm/guard/snapshots")
             self.site_id = _safe_component(cfg.get("site_id", "site1"))
-            self.quarantine_dir = os.path.join(cfg.get("quarantine_dir", "/opt/quarantine/wp_plugins"), self.site_id)
+            self.snapshot_root = _snapshot_root(cfg, self.site_id, self.path_resolution["static_comm_path_resolved"])
+            if not os.path.isabs(self.snapshot_root) or os.path.commonpath((
+                    os.path.realpath(self.plugin_dir), os.path.realpath(self.snapshot_root))) == os.path.realpath(self.plugin_dir):
+                raise ValueError("Snapshot root must be absolute and outside the plugin directory")
+            self.quarantine_client = QuarantineClient(self)
 
             self._signing_keys = self.tree_node.get('config', {}).get('security', {}).get('signing', {})
             self._has_signing_keys = bool(self._signing_keys.get('privkey')) and bool(
@@ -185,7 +227,7 @@ class Agent(BootAgent):
                 priv_pem = pem_fix(priv_pem)
                 self._signing_key_obj = RSA.import_key(priv_pem.encode() if isinstance(priv_pem, str) else priv_pem)
 
-            self.enforce = bool(cfg.get("enforce", False))
+            self.enforce = cfg.get("enforce") is True
             self.interval = int(cfg.get("interval", 30))
             self.rpc_role = cfg.get("rpc_router_role", "hive.rpc")
             self.alert_role = cfg.get("alert_to_role", None)
@@ -193,11 +235,7 @@ class Agent(BootAgent):
             self.read_only = bool(cfg.get("read_only", False))
 
 
-            self.block_new = False
-            m = self._load_manifest()
-            self.block_new = bool(m.get("block_new", self.block_new))
-            self.log(f"[PLUGIN-GUARD][INIT] Block-New restored as {self.block_new}", level="INFO")
-
+            self.block_new = cfg.get("block_new") is True
             m = self._load_manifest()
             self.block_new = bool(m.get("block_new", self.block_new))
             self.enforce = bool(m.get("enforce", self.enforce))
@@ -226,7 +264,11 @@ class Agent(BootAgent):
             str: The hexadecimal SHA256 digest.
         """
         h = hashlib.sha256()
-        with open(path, "rb") as f:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("Expected a regular file inside the plugin")
             while chunk := f.read(8192):
                 h.update(chunk)
         return h.hexdigest()
@@ -244,7 +286,10 @@ class Agent(BootAgent):
         """
         # WP auto-updates append suffixes (e.g., akismet_1234 → akismet)
         folder = _safe_component(folder)
-        return _safe_component(folder.split("_")[0] or folder)
+        norm = _safe_component(folder.split("_")[0] or folder)
+        if norm == ".manifest":
+            raise ValueError("Reserved plugin baseline name")
+        return norm
 
     def _snapshot_plugin(self, plugin_folder, out_path):
         """
@@ -373,12 +418,7 @@ class Agent(BootAgent):
             # --- cleanup stale manifest records ---
             changed = False
 
-            for name in list(manifest["tracked_plugins"].keys()):
-                if name not in existing:
-                    self.log(f"[PLUGIN-GUARD][CLEANUP] 🧹 Removing stale tracked record for {name}", level="INFO")
-                    del manifest["tracked_plugins"][name]
-                    changed = True
-
+            # Preserve approved baselines for missing or quarantined plugins.
             for name in list(manifest["untracked_plugins"].keys()):
                 if name not in existing:
                     self.log(f"[PLUGIN-GUARD][CLEANUP] 🧹 Removing stale untracked record for {name}", level="INFO")
@@ -415,7 +455,12 @@ class Agent(BootAgent):
                         self.drop_alert({"plugin": folder, "path": path, "reason": "Linked plugin entry cannot be inspected safely.", "action": "linked_plugin", "enforce": self.enforce, "timestamp": int(time.time())})
                     continue
                 if os.path.isdir(path):
-                    current_plugins.append((self._normalize_folder_name(folder), folder))
+                    try:
+                        current_plugins.append((self._normalize_folder_name(folder), folder))
+                    except ValueError:
+                        if self.should_alert(f"unsafe-name:{folder}"):
+                            self.drop_alert({"plugin": repr(folder), "path": self.plugin_dir,
+                                             "action": "unsafe_name", "reason": "Invalid plugin name."})
 
             normalized_counts = {}
             for norm, _folder in current_plugins:
@@ -448,6 +493,11 @@ class Agent(BootAgent):
                     continue
 
                 approval = manifest.get("tracked_plugins", {}).get(folder)
+                if folder in manifest["tracked_plugins"] and not has_baseline:
+                    if self.should_alert(f"missing-baseline:{folder}"):
+                        self.drop_alert({"plugin": folder, "path": fpath, "action": "unsafe_baseline",
+                                         "reason": "Approved plugin baseline missing. Review before taking action."})
+                    continue
                 if has_baseline and (not isinstance(approval, dict)
                                      or approval.get("normalized") != norm
                                      or approval.get("manifest_file") != f"{norm}.json"):
@@ -491,60 +541,15 @@ class Agent(BootAgent):
 
                     self.log(f"[PLUGIN-GUARD][DIR-AUDIT] 🚨 Untrusted plugin detected: {folder}", level="WARN")
 
-                    # prioritize block-new over enforce, but never both
-                    if self.block_new and not getattr(self, "read_only", False) and not getattr(self, "_suppress_alerts", False):
+                    if (self.block_new or self.enforce) and not self.read_only:
                         try:
-                            shutil.rmtree(fpath)
-                            self.log(f"[PLUGIN-GUARD][BLOCK] ❌ Deleted untracked plugin {folder} instantly.",
-                                     level="CRITICAL")
-                            self.drop_alert({
-                                "plugin": folder,
-                                "path": fpath,
-                                "reason": "Untracked plugin deleted under Block-New enforcement.",
-                                "action": "auto_delete",
-                                "enforce": self.enforce,
-                                "timestamp": int(time.time())
-                            })
-                            continue
-                        except Exception as be:
-                            self.log(f"[PLUGIN-GUARD][BLOCK][ERROR] Failed to delete {folder}: {be}", level="ERROR")
-
-
-                    if self.enforce and not getattr(self, "read_only", False):
-
-                        try:
-
                             self._quarantine(folder, fpath)
-
-                            self.log(f"[PLUGIN-GUARD][ENFORCE] 🚨 Quarantined untracked plugin {folder}.", level="WARN")
-
-                            if not getattr(self, "_suppress_alerts", False) and self.should_alert(
-                                    f"{folder}:auto_quarantine"):
-                                alert_info = dict(info)
-
-                                alert_info["action"] = "auto_quarantine"
-
-                                alert_info["reason"] = "Untracked plugin quarantined under Enforcement mode."
-
-                                self.drop_alert(alert_info)
-
-                            continue
-
-
-                        except Exception as qe:
-
-                            self.log(f"[PLUGIN-GUARD][ENFORCE][ERROR] Failed to quarantine {folder}: {qe}", level="ERROR")
-
-                            if not getattr(self, "_suppress_alerts", False) and self.should_alert(f"{folder}:quarantine_failed"):
-                                alert_info = dict(info)
-                                alert_info["action"] = "quarantine_failed"
-                                alert_info["reason"] = f"Failed to quarantine untracked plugin: {qe}"
-                                self.drop_alert(alert_info)
-
-                    else:
-                        self.log(f"[PLUGIN-GUARD][BLOCK] Enforcement inactive or read-only; leaving {folder} in place.", level="INFO")
-
-                    if not getattr(self, "_suppress_alerts", False) and self.should_alert(folder):
+                            info["action"] = "auto_quarantine"
+                        except Exception as exc:
+                            info["action"] = "quarantine_failed"
+                            self.log(f"[PLUGIN-GUARD] Quarantine unconfirmed for {folder}", error=exc, level="ERROR")
+                    if not getattr(self, "_suppress_alerts", False) and self.should_alert(
+                            f"{folder}:{info.get('action', 'detected')}"):
                         self.drop_alert(info)
 
             present_norms = {norm for norm, _folder in current_plugins}
@@ -570,79 +575,62 @@ class Agent(BootAgent):
                         self.drop_alert(info)
 
         except Exception as e:
-            self.log("[PLUGIN-GUARD] Failed to list plugin dir", error=e)
+            self.log("[PLUGIN-GUARD] Plugin scan failed", error=e, level="ERROR")
             return
 
+    @_panel_command
     @_serialize_manifest
     def cmd_toggle_block(self, content, packet, identity=None):
-        req = packet.get("content", {})
-        enable = bool(req.get("block_new", not self.block_new))
-        self.block_new = enable
+        self._set_mode(content, "block_new")
 
-        manifest = self._load_manifest()
-        manifest["block_new"] = self.block_new
-        self._save_manifest(manifest)
-
-        if self.block_new:
-            # warn operator before the scan loop enforces
-            self.log("[PLUGIN-GUARD][WARN] ⚠️ Block-New enabled. "
-                     "All untracked plugins will be deleted on next scan.", level="WARN")
-
-            self._suppress_alerts = True
-            try:
-                self.drop_alert({
-                    "plugin": "system",
-                    "path": self.plugin_dir,
-                    "reason": "Operator enabled Block-New mode. "
-                              "All untracked plugins will be deleted on next scan.",
-                    "enforce": self.enforce,
-                    "action": "mode_change",
-                    "timestamp": int(time.time())
-                })
-            finally:
-                self._suppress_alerts = False
-
-        else:
-            self.log("[PLUGIN-GUARD][INFO] Block-New disabled. "
-                     "Untracked plugins will no longer be automatically deleted.", level="INFO")
-
-        self._cmd_list_alert_status(
-            req.get("session_id", "none"),
-            req.get("token"),
-            req.get("return_handler", "plugin_guard.panel.update"),
-        )
+    def _set_mode(self, content, mode):
+        enable = content.get(mode)
+        try:
+            if not isinstance(enable, bool) or (enable and not self.quarantine_client.configured):
+                raise ValueError("Enabling automatic containment requires the quarantine service")
+            manifest = self._load_manifest()
+            manifest[mode] = enable
+            self._save_manifest(manifest)
+            setattr(self, mode, enable)
+        except Exception as exc:
+            self.log(f"[PLUGIN-GUARD] Failed to persist {mode}", error=exc, level="ERROR")
+            self._broadcast_output({"operation": mode, "success": False},
+                                   session_id=content["session_id"], token=content["token"])
+            return
+        self.log(f"[PLUGIN-GUARD] Persisted {mode}={enable}", level="INFO")
+        if enable:
+            scope = "Untracked" if mode == "block_new" else "Untracked or modified"
+            self.drop_alert({"plugin": "system", "path": self.plugin_dir, "action": "mode_change",
+                             "enforce": self.enforce, "timestamp": int(time.time()),
+                             "reason": f"{scope} plugins will be submitted for quarantine on the next scan."})
+        self._cmd_list_alert_status(content["session_id"], content["token"])
 
     def _quarantine(self, folder, fpath):
-        """
-        Moves an unauthorized or modified plugin folder to the configured
-        quarantine directory and logs the action.
+        """The privileged service alone selects the destination and moves the plugin."""
+        if self.read_only or not self.quarantine_client.configured:
+            raise PermissionError("Plugin quarantine is disabled")
+        if _safe_child(self.plugin_dir, folder) != fpath or not os.path.isdir(fpath):
+            raise ValueError("Invalid plugin directory")
+        item = self.quarantine_client.quarantine(fpath, kind="plugin", reason="wordpress_plugin_guard")
+        if (item.get("kind") != "plugin" or item.get("status") != "quarantined"
+                or item.get("original_path") != fpath or not re.fullmatch("[0-9a-f]{32}", item.get("id", ""))):
+            raise ValueError("Quarantine not confirmed")
+        self.log(f"[PLUGIN-GUARD] Quarantined {folder} receipt={item['id']}", level="INFO")
+        return item
 
-        Args:
-            folder (str): The name of the plugin folder.
-            fpath (str): The full path to the plugin to be moved.
-        """
-        if getattr(self, "read_only", False):
-            raise PermissionError("Plugin guard is in read-only mode")
-        self._ensure_dir(self.quarantine_dir)
-        qpath = _safe_child(self.quarantine_dir, f"{_safe_component(folder)}_{int(time.time())}")
-        if os.path.lexists(qpath):
-            raise FileExistsError("Quarantine destination already exists")
-        try:
-            shutil.move(fpath, qpath)
-            self.log(f"[PLUGIN-GUARD] Quarantined {folder} → {qpath}")
-        except Exception as e:
-            fallback = f"{qpath}.failcopy"
-            self.log(f"[PLUGIN-GUARD][QUARANTINE][FAIL] Move failed: {e}; attempting fallback copy → {fallback}",
-                     level="ERROR")
-            try:
-                # Preserve links rather than copying arbitrary targets outside
-                # the plugin when rename fails across filesystems.
-                shutil.copytree(fpath, fallback, symlinks=True)
-                shutil.rmtree(fpath)
-                self.log(f"[PLUGIN-GUARD][QUARANTINE] Fallback succeeded: copied to {fallback}", level="WARN")
-            except Exception as final_e:
-                self.log(f"[PLUGIN-GUARD][QUARANTINE][FATAL] Fallback copy also failed: {final_e}", level="CRITICAL")
-                raise RuntimeError(f"Could not quarantine plugin {folder}") from final_e
+    def _receipts(self):
+        """Only show active receipts for immediate children of this plugin directory."""
+        result = []
+        for item in self.quarantine_client.list_items():
+            path = item["original_path"]
+            if (item.get("kind") == "plugin" and item.get("status") in ("quarantined", "archived")
+                    and os.path.dirname(path) == self.plugin_dir
+                    and re.fullmatch("[0-9a-f]{32}", item["id"])):
+                result.append({"id": item["id"], "plugin": _safe_component(os.path.basename(path)),
+                               "timestamp": item["timestamp"], "status": item["status"],
+                               "sha256": item.get("sha256"),
+                               "can_restore": not os.path.lexists(path)})
+        return result
 
     def should_alert(self, key):
         """
@@ -674,7 +662,7 @@ class Agent(BootAgent):
             endpoints = self.get_nodes_by_role(self.alert_role)
             if not endpoints:
                 self.log("[PLUGIN-GUARD][ALERT] No alert-compatible agents found.", level="WARN")
-                return
+                endpoints = []
 
             pk1 = self.get_delivery_packet("standard.command.packet")
             pk2 = self.get_delivery_packet("notify.alert.general")
@@ -698,16 +686,11 @@ class Agent(BootAgent):
                 "origin": self.command_line_args.get("universal_id", "unknown")
             })
 
-            self.log_proto(
-                f"ALERT dispatched for plugin {info.get('plugin')} at {info.get('path')}",
-                level="WARN",
-                block="DROP_ALERT"
-            )
-
             pk1.set_packet(pk2, "content")
             for ep in endpoints:
                 pk1.set_payload_item("handler", ep.get_handler())
-                self.pass_packet(pk1, ep.get_universal_id())
+                if not self.pass_packet(pk1, ep.get_universal_id()):
+                    self.log("[PLUGIN-GUARD] Alert dispatch unconfirmed.", level="ERROR")
 
             details = {
                 "plugin": info.get("plugin"),
@@ -726,6 +709,7 @@ class Agent(BootAgent):
 
 
     # === RPC Commands ===
+    @_panel_command
     def cmd_list_plugins(self, content, packet, identity=None):
         """
         RPC command to list the names of all plugin folders currently present
@@ -749,60 +733,12 @@ class Agent(BootAgent):
             token=token
         )
 
+    @_panel_command
     @_serialize_manifest
     def cmd_enforce(self, content, packet, identity=None):
-        """
-        RPC command to toggle enforcement mode on or off.
-        Persists state in manifest and notifies operator.
-        """
-        try:
-            req = packet.get("content", {})
-            # If enforce is included, use it; otherwise flip current state
-            if "enforce" in req:
-                enable = bool(req.get("enforce"))
-            else:
-                enable = not self.enforce
+        self._set_mode(content, "enforce")
 
-            self.enforce = enable
-            manifest = self._load_manifest()
-            manifest["enforce"] = self.enforce
-            self._save_manifest(manifest)
-            self.log(f"[PLUGIN-GUARD] Persisted enforce={self.enforce} to manifest", level="INFO")
-
-            # operator log + alert
-            if self.enforce:
-                self.log("[PLUGIN-GUARD][WARN] ⚔️ Enforcement enabled. "
-                         "Untracked or modified plugins will be moved to quarantine on next scan.",
-                         level="WARN")
-
-                try:
-                    self._suppress_alerts = True
-                    self.drop_alert({
-                        "plugin": "system",
-                        "path": self.plugin_dir,
-                        "reason": "Operator enabled Enforcement mode. "
-                                  "Untracked or modified plugins will be quarantined on next scan.",
-                        "enforce": self.enforce,
-                        "action": "mode_change",
-                        "timestamp": int(time.time())
-                    })
-                finally:
-                    self._suppress_alerts = False
-
-
-            else:
-                self.log("[PLUGIN-GUARD][INFO] Enforcement disabled. "
-                         "No automatic quarantines will occur.", level="INFO")
-
-            # send updated state to panel
-            return_handler = req.get("return_handler", "plugin_guard.panel.update")
-            session_id = req.get("session_id", "none")
-            token = req.get("token", str(int(time.time())))
-            self._cmd_list_alert_status(session_id, token, return_handler)
-
-        except Exception as e:
-            self.log("[PLUGIN-GUARD][ERROR] cmd_enforce failed", error=e)
-
+    @_panel_command
     @_serialize_manifest
     def cmd_snapshot_plugin(self, content, packet, identity=None):
         """
@@ -884,7 +820,8 @@ class Agent(BootAgent):
             "site": self.site_id,
             "tracked_plugins": {},
             "untracked_plugins": {},
-            "block_new": False
+            "block_new": self.block_new,
+            "enforce": self.enforce,
         }
 
         if os.path.exists(path):
@@ -899,6 +836,8 @@ class Agent(BootAgent):
                 data["block_new"] = False
             if "enforce" not in data:
                 data["enforce"] = False
+            if type(data["block_new"]) is not bool or type(data["enforce"]) is not bool:
+                raise ValueError("Invalid plugin enforcement state")
             if not isinstance(data.get("pending_approvals", {}), dict):
                 raise ValueError("Invalid pending approval state")
             return data
@@ -914,6 +853,7 @@ class Agent(BootAgent):
             lambda: _atomic_write_json(path, manifest)
         )
 
+    @_panel_command
     @_serialize_manifest
     def cmd_snapshot_untracked(self, content, packet, identity=None):
         """
@@ -969,6 +909,7 @@ class Agent(BootAgent):
         finally:
             self._suppress_alerts = False
 
+    @_panel_command
     @_serialize_manifest
     def cmd_snapshot_plugins(self, content, packet, identity=None):
         """
@@ -995,17 +936,18 @@ class Agent(BootAgent):
             token=token
         )
 
+    @_panel_command
     @_serialize_manifest
     def cmd_disapprove_plugin(self, content, packet, identity=None):
         """
         Remove a plugin from tracked list.
-        If 'manual_quarantine' flag is True, also move it to quarantine.
         """
         self._suppress_alerts = True
         try:
             req = packet.get("content", {})
             plugin = req.get("plugin")
-            do_quarantine = bool(req.get("manual_quarantine", False))
+            if req.get("manual_quarantine"):
+                raise ValueError("Use the separate quarantine command")
 
             session_id = req.get("session_id", "none")
             token = req.get("token", str(int(time.time())))
@@ -1024,6 +966,8 @@ class Agent(BootAgent):
             # --- Drop from tracked
             if plugin in tracked:
                 norm = _safe_component(tracked[plugin]["normalized"])
+                if norm != self._normalize_folder_name(plugin):
+                    raise ValueError("Refusing mismatched plugin baseline")
                 manifest_file = _safe_child(os.path.join(self.snapshot_root, self.site_id), f"{norm}.json")
                 if os.path.exists(manifest_file):
                     os.remove(manifest_file)
@@ -1044,146 +988,67 @@ class Agent(BootAgent):
             self._suppress_alerts = False
 
 
+    @_panel_command
     @_serialize_manifest
     def cmd_quarantine_plugin(self, content, packet, identity=None):
-        """
-        Move a plugin (tracked or untracked) directly to quarantine.
-        """
-        try:
-            if getattr(self, "read_only", False):
-                raise PermissionError("Plugin guard is in read-only mode")
-            req = packet.get("content", {})
-            plugin = req.get("plugin")
-            session_id = req.get("session_id", "none")
-            token = req.get("token", str(int(time.time())))
-            return_handler = req.get("return_handler", "plugin_guard.panel.update")
+        self._containment_request(content, "quarantine")
 
-            if not plugin:
-                self.log("[PLUGIN-GUARD] No plugin specified for quarantine", level="WARN")
-                return
-
-            plugin = _safe_component(plugin)
-            fpath = _safe_child(self.plugin_dir, plugin)
-            if not os.path.isdir(fpath):
-                self.log(f"[PLUGIN-GUARD][QUARANTINE] Plugin {plugin} not found in plugins directory.", level="WARN")
-                return
-
-            self._ensure_dir(self.quarantine_dir)
-            qpath = _safe_child(self.quarantine_dir, f"{plugin}_{int(time.time())}")
-            if os.path.lexists(qpath):
-                raise FileExistsError("Quarantine destination already exists")
-
-            try:
-                shutil.move(fpath, qpath)
-                self.log(f"[PLUGIN-GUARD][QUARANTINE] Moved {plugin} → {qpath}", level="WARN")
-            except Exception as qe:
-                self.log(f"[PLUGIN-GUARD][ERROR] Failed to move {plugin} to quarantine: {qe}", level="ERROR")
-                return
-
-            # update manifest: remove from both tracked/untracked
-            manifest = self._load_manifest()
-            if plugin in manifest.get("tracked_plugins", {}):
-                del manifest["tracked_plugins"][plugin]
-            if plugin in manifest.get("untracked_plugins", {}):
-                del manifest["untracked_plugins"][plugin]
-            self._save_manifest(manifest)
-
-            self._cmd_list_alert_status(session_id, token, return_handler)
-
-        except Exception as e:
-            self.log("[PLUGIN-GUARD][ERROR] cmd_quarantine_plugin failed", error=e)
-
+    @_panel_command
     @_serialize_manifest
-    def cmd_delete_quarantined_plugin(self, content, packet, identity=None):
-        """
-        Permanently delete a quarantined plugin folder.
-        """
-        try:
-            if getattr(self, "read_only", False):
-                raise PermissionError("Plugin guard is in read-only mode")
-            req = packet.get("content", {})
-            plugin = req.get("plugin")
-            session_id = req.get("session_id", "none")
-            token = req.get("token", str(int(time.time())))
-            return_handler = req.get("return_handler", "plugin_guard.panel.update")
+    def cmd_archive_plugin(self, content, packet, identity=None):
+        self._containment_request(content, "archive")
 
-            if not plugin:
-                self.log("[PLUGIN-GUARD] No plugin specified for deletion.", level="WARN")
-                return
-
-            qpath = _safe_child(self.quarantine_dir, plugin)
-            if not os.path.isdir(qpath):
-                self.log(f"[PLUGIN-GUARD][DELETE] Plugin {plugin} not found in quarantine.", level="WARN")
-                return
-
-            try:
-                shutil.rmtree(qpath)
-                self.log(f"[PLUGIN-GUARD][DELETE] Permanently deleted quarantined plugin {plugin}", level="CRITICAL")
-            except Exception as de:
-                self.log(f"[PLUGIN-GUARD][ERROR] Failed to delete {plugin}: {de}", level="ERROR")
-                return
-
-            # cleanup manifest in case any ghost entries linger
-            manifest = self._load_manifest()
-            for key in ["tracked_plugins", "untracked_plugins"]:
-                if plugin in manifest.get(key, {}):
-                    del manifest[key][plugin]
-            self._save_manifest(manifest)
-
-            # refresh panel
-            self._cmd_list_alert_status(session_id, token, return_handler)
-
-        except Exception as e:
-            self.log("[PLUGIN-GUARD][ERROR] cmd_delete_quarantined_plugin failed", error=e)
-
+    @_panel_command
     @_serialize_manifest
     def cmd_restore_plugin(self, content, packet, identity=None):
-        """
-        Move a quarantined plugin back to the active plugins directory.
-        """
-        self._suppress_alerts = True
+        self._containment_request(content, "restore")
+
+    def _containment_request(self, content, operation):
+        result = {"operation": operation, "success": False}
+        plugin = "unknown"
         try:
-            if getattr(self, "read_only", False):
-                raise PermissionError("Plugin guard is in read-only mode")
-            req = packet.get("content", {})
-            plugin = req.get("plugin")
-            session_id = req.get("session_id", "none")
-            token = req.get("token", str(int(time.time())))
-            return_handler = req.get("return_handler", "plugin_guard.panel.update")
+            if not self.quarantine_client.configured or self.read_only:
+                raise PermissionError("Quarantine service disabled")
+            if operation == "quarantine":
+                plugin = _safe_component(content.get("plugin"))
+                item = self._quarantine(plugin, _safe_child(self.plugin_dir, plugin))
+            elif operation == "archive":
+                plugin = _safe_component(content.get("plugin"))
+                original = _safe_child(self.plugin_dir, plugin)
+                if not os.path.isdir(original) or not isinstance(content.get("approval"), dict):
+                    raise ValueError("Expected an existing plugin and signed archive approval")
+                item = self.quarantine_client.archive(original, content["approval"])
+                if (item.get("status") != "archived" or item.get("kind") != "plugin"
+                        or item.get("original_path") != original
+                        or not re.fullmatch("[0-9a-f]{32}", item.get("id", ""))):
+                    raise ValueError("Pristine archive not confirmed")
+                self.log(f"[PLUGIN-GUARD] Archived {plugin} receipt={item['id']}. Baseline unchanged.", level="INFO")
+            else:
+                receipt = content.get("receipt_id")
+                if (not isinstance(receipt, str) or not re.fullmatch("[0-9a-f]{32}", receipt)
+                        or not isinstance(content.get("approval"), dict)
+                        or any(k in content for k in ("plugin", "path", "original_path", "destination", "qpath"))):
+                    raise ValueError("Expected a receipt and signed approval")
+                match = next((r for r in self._receipts() if r["id"] == receipt), None)
+                if not match:
+                    raise ValueError("No matching plugin receipt")
+                plugin = match["plugin"]
+                original = _safe_child(self.plugin_dir, plugin)
+                if os.path.lexists(original):
+                    raise FileExistsError("Plugin destination already exists")
+                item = self.quarantine_client.restore(receipt, content["approval"])
+                if (item.get("status") != "restored" or item.get("id") != receipt
+                        or item.get("kind") != "plugin" or item.get("original_path") != original):
+                    raise ValueError("Restore not confirmed")
+                self.log(f"[PLUGIN-GUARD] Restored {plugin} receipt={receipt}. Baseline unchanged.", level="INFO")
+            result.update(success=True, plugin=plugin, receipt_id=item["id"])
+        except Exception as exc:
+            self.log(f"[PLUGIN-GUARD] {operation} unconfirmed for {plugin}", error=exc, level="ERROR")
+            self.drop_alert({"plugin": plugin, "path": self.plugin_dir, "enforce": self.enforce,
+                             "action": f"{operation}_failed", "reason": "Operation not confirmed. Check the service journal."})
+        self._broadcast_output(result, session_id=content["session_id"], token=content["token"])
 
-            plugin = _safe_component(plugin)
-            qsrc = _safe_child(self.quarantine_dir, plugin)
-            if not os.path.exists(qsrc):
-                self.log(f"[PLUGIN-GUARD][RESTORE] Plugin {plugin} not found in quarantine.", level="WARN")
-                return
-
-            dst = _safe_child(self.plugin_dir, self._normalize_folder_name(plugin))
-            if os.path.lexists(dst):
-                raise FileExistsError("Restore destination already exists")
-            if not os.path.isdir(qsrc):
-                raise ValueError("Quarantined plugin is not a directory")
-            norm_name = self._normalize_folder_name(plugin)
-            manifest_path = _safe_child(os.path.join(self.snapshot_root, self.site_id), f"{norm_name}.json")
-            self._begin_approval(norm_name, norm_name)
-            shutil.move(qsrc, dst)
-            self.log(f"[PLUGIN-GUARD][RESTORE] Restored {plugin} → {dst}")
-
-            # --- Auto-trust restored plugin ---
-            fpath = dst
-
-            if os.path.isdir(fpath):
-                self._snapshot_plugin(fpath, manifest_path)
-                self._finish_approval(norm_name, norm_name)
-                self.log(f"[PLUGIN-GUARD][RESTORE] Auto-trusted {plugin} after restore.")
-
-            self._cmd_list_alert_status(session_id, token, return_handler)
-
-        except Exception as e:
-            self.log("[PLUGIN-GUARD][ERROR] cmd_restore_plugin failed", error=e)
-        finally:
-            self._suppress_alerts = False
-
-
+    @_panel_command
     def cmd_list_alert_status(self, content, packet, identity=None):
         """
         RPC command to list plugin status:
@@ -1198,12 +1063,12 @@ class Agent(BootAgent):
             token = req.get("token", str(int(time.time())))
             return_handler = req.get("return_handler", "plugin_guard.panel.update")
 
-            self._cmd_list_alert_status(session_id, token, return_handler)
+            self._cmd_list_alert_status(session_id, token, return_handler, req.get("page"))
         except Exception as e:
             self.log(error=e, block="cmd_list_alert_status")
 
     @_serialize_manifest
-    def _cmd_list_alert_status(self, session_id="none", token=None, return_handler="plugin_guard.panel.update"):
+    def _cmd_list_alert_status(self, session_id="none", token=None, return_handler="plugin_guard.panel.update", page=0):
         """
         Internal version of cmd_list_alert_status so other commands can trigger a full panel refresh.
         """
@@ -1298,20 +1163,30 @@ class Agent(BootAgent):
             if plugin not in tracked_alerts and plugin not in tracked_clean:
                 tracked_alerts[plugin] = {"reason": "Plugin approval did not complete; review or retry before trusting it."}
 
-        quarantined = []
-        if os.path.exists(self.quarantine_dir):
-            for folder in os.listdir(self.quarantine_dir):
-                qpath = os.path.join(self.quarantine_dir, folder)
-                if os.path.isdir(qpath):
-                    quarantined.append(folder)
+        receipts = []
+        available = False
+        if self.quarantine_client.configured:
+            try:
+                receipts = self._receipts()
+                available = True
+            except Exception as exc:
+                self.log("[PLUGIN-GUARD] Quarantine journal unavailable.", error=exc, level="WARN")
 
+        receipts, index, pages = receipt_page(receipts, page)
         scan_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         self._broadcast_output(
             {
                 "tracked_clean": tracked_clean,
                 "tracked_alerts": tracked_alerts,
                 "untracked": untracked,
-                "quarantined_plugins": quarantined,
+                "plugin_dir": self.plugin_dir,
+                "page": index,
+                "pages": pages,
+                "quarantined_plugins": [r for r in receipts if r["status"] == "quarantined"],
+                "archived_plugins": [r for r in receipts if r["status"] == "archived"],
+                "quarantine_available": available,
+                "quarantine_configured": self.quarantine_client.configured,
+                "read_only": self.read_only,
                 "block_new": self.block_new,
                 "enforce_state": self.enforce,
                 "last_scan": scan_time,
@@ -1338,11 +1213,12 @@ class Agent(BootAgent):
                     "session_id": session_id,
                     "token": token,
                     **output,
+                    "agent_uid": self.command_line_args["universal_id"],
                     "timestamp": int(time.time())
                 }
 
             # Send securely via BootAgent's crypto pipeline
-            self.crypto_reply(
+            delivered = self.crypto_reply(
                 response_handler=handler,
                 payload=payload,
                 session_id=session_id,
@@ -1350,7 +1226,8 @@ class Agent(BootAgent):
                 rpc_role=self.rpc_role
             )
 
-            self.log("[PLUGIN-GUARD] Broadcasted panel output")
+            if not delivered:
+                self.log("[PLUGIN-GUARD] Panel response delivery not confirmed.", level="WARN")
 
 
         except Exception as e:

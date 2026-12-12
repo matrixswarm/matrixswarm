@@ -7,6 +7,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +38,7 @@ class _Identity:
 _STUB_MODULE_NAMES = (
     "agents.python_core.email_send.factory.email_queue_manager",
     "core.python_core.boot_agent",
+    "core.python_core.mixin.alert_gateway",
     "core.python_core.class_lib.packet_delivery.utility.encryption.utility.identity",
     "core.python_core.class_lib.packet_delivery.utility.security.packet_security",
     "core.python_core.class_lib.processes.thread_launcher",
@@ -87,7 +89,8 @@ def _load_agent_module():
     spec = importlib.util.spec_from_file_location(name, AGENT_PATH)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
-    spec.loader.exec_module(module)
+    with patch.object(sys, "path", [str(ROOT / "matrixos"), *sys.path]):
+        spec.loader.exec_module(module)
     return module
 
 

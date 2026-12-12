@@ -7,11 +7,12 @@ from collections.abc import Mapping
 from copy import deepcopy
 import fnmatch
 import json
+import sys
 import time
 from types import SimpleNamespace
 from typing import Any
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import uuid
 
 from tests.test_harvester_policy import AGENT_PATH, CHECK, POLICY, ROOT, target
@@ -78,8 +79,11 @@ def load_plaintext_relay():
     agent_class = next(node for node in tree.body if isinstance(node, ast.ClassDef))
     methods = [node for node in agent_class.body if isinstance(node, ast.FunctionDef)
                and node.name in {"cmd_send_alert_msg", "format_message"}]
-    stub = ast.ClassDef(name="Relay", bases=[], keywords=[], body=methods, decorator_list=[])
-    namespace = {"IdentityObject": object}
+    with patch.object(sys, "path", [str(ROOT / "matrixos"), *sys.path]):
+        from core.python_core.mixin.alert_gateway import AlertGatewayMixin
+    stub = ast.ClassDef(name="Relay", bases=[ast.Name(id="AlertGatewayMixin", ctx=ast.Load())],
+                        keywords=[], body=methods, decorator_list=[])
+    namespace = {"IdentityObject": object, "AlertGatewayMixin": AlertGatewayMixin}
     module = ast.fix_missing_locations(ast.Module(body=[stub], type_ignores=[]))
     exec(compile(module, str(path), "exec"), namespace)
     relay = namespace["Relay"]()
