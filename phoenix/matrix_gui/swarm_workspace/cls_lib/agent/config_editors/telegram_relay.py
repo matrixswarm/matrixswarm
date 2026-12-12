@@ -26,7 +26,10 @@ class TelegramRelay(BaseEditor, ServiceRolesMixin):
         form.addRow(self.encrypt_alerts)
 
         explanation = QLabel(
-            "Uses this agent's assigned packet signing keys. "
+            "Alert delivery is the deployment default. For live controls, assign a dedicated "
+            "persistent_state record from Registry. The last saved gateway setting overrides "
+            "this default across restarts and redeployments with the same agent ID and key.\n"
+            "Encryption uses this agent's assigned packet signing keys. "
             "If secure wrapping fails, the alert is not sent in plaintext."
         )
         explanation.setWordWrap(True)

@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import QStyle
 from matrix_gui.core.panel.custom_panels.interfaces.base_panel_interface import PhoenixPanelInterface
 from matrix_gui.core.class_lib.packet_delivery.packet.standard.command.packet import Packet
 from matrix_gui.core.panel.control_bar import PanelButton
+from matrix_gui.core.panel.alert_gateway import AlertGatewayControl
 from matrix_gui.core.emit_gui_exception_log import emit_gui_exception_log
 from matrix_gui.modules.vault.services.vault_connection_singleton import VaultConnectionSingleton
 from matrix_gui.core.utils.crypto_utils import (
@@ -202,6 +203,8 @@ class EmailSend(PhoenixPanelInterface):
     def _build_layout(self):
         try:
             outer_layout = QVBoxLayout()
+            self.gateway = AlertGatewayControl(self)
+            outer_layout.addWidget(self.gateway)
             self.tabs = QTabWidget()
             self.send_tab = QWidget()
             layout = QVBoxLayout(self.send_tab)
@@ -351,6 +354,7 @@ class EmailSend(PhoenixPanelInterface):
         input_box = QGroupBox("🔐 Encrypted Message")
         input_layout = QVBoxLayout(input_box)
         self.encrypted_alert_input = QTextEdit()
+        self.encrypted_alert_input.setAcceptRichText(False)
         self.encrypted_alert_input.setPlaceholderText(
             "Paste the entire email here, beginning with\n"
             "MATRIXSWARM-ENCRYPTED-ALERT-V1"
@@ -699,10 +703,10 @@ class EmailSend(PhoenixPanelInterface):
             QMessageBox.critical(self, "Error", f"Failed to send email: {e}")
 
     def _connect_signals(self):
-        pass
+        self.gateway.load()
 
     def _disconnect_signals(self):
-        pass
+        self.gateway.client.disconnect_bus()
 
     def get_panel_buttons(self):
         return [PanelButton("📧", "EmailSend", lambda: self.session_window.show_specialty_panel(self))]

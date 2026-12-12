@@ -470,12 +470,16 @@ class CoreSpawner(CoreSpawnerSecureMixin):
                 os.close(tree)
             import_fd = trusted_agent_import_root(site_root_path, lang, agent_name)
 
-            # Integrity Check: Use embedded source or load from file and verify hash
-            if tree_node and "src_embed" in tree_node:
+            # Phoenix supplies a source hash for Clown Car. Honor explicit
+            # hashes on disk-based deployments too.
+            embedded = tree_node is not None and "src_embed" in tree_node
+            if embedded:
                 src_bytes = base64.b64decode(tree_node["src_embed"])
+                source_label = "embedded in the directive"
                 logger.log(f"[SPAWN] Using embedded agent source for {agent_name}.")
             else:
                 src_bytes = read_agent_source(site_root_path, lang, agent_name, ext)
+                source_label = source_path
                 logger.log(f"[SPAWN] ✅ Found source for {agent_name} at {source_path}")
 
             real_hash = hashlib.sha256(src_bytes).hexdigest()
@@ -486,7 +490,7 @@ class CoreSpawner(CoreSpawnerSecureMixin):
                 if real_hash != expected_hash:
                     msg = (
                         f"HASH MISMATCH for agent '{agent_name}'\n"
-                        f"  Source: {spawn_path}\n"
+                        f"  Source: {source_label}\n"
                         f"  Expected: {expected_hash}\n"
                         f"  Got:      {real_hash}\n"
                         f"  (Prefix: expected {expected_hash[:8]}... got {real_hash[:8]}...)\n"
@@ -497,13 +501,17 @@ class CoreSpawner(CoreSpawnerSecureMixin):
                 else:
                     msg = (
                         f"HASH OK for agent '{agent_name}'\n"
-                        f"  Source: {source_path}\n"
+                        f"  Source: {source_label}\n"
                         f"  hash_bang: {expected_hash}\n"
                         f"  Passed:    {real_hash[:12]}... (matched)"
                     )
                     logger.log(f"[SPAWN-HASH] {msg}")
-            elif not expected_hash:
-                logger.log(f"[SPAWN-HASH] No hash_bang provided for agent '{agent_name}' — spawn continues without integrity check.")
+            elif embedded:
+                logger.log(
+                    f"[SPAWN-HASH] Embedded agent '{agent_name}' has no hash_bang. "
+                    "Spawn continues without comparing the source to a deployment hash.",
+                    level="WARN",
+                )
 
             # Write the verified source to a runnable file in the pod
             run_path = os.path.join(spawn_path, "run")

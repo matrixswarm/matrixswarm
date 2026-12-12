@@ -625,7 +625,7 @@ matrix_directive = {
                     "panel": ["wordpress_plugin_guard.plugin_guard"]
                 },
                 "plugin_dir": "/var/www/html/wordpress/wp-content/plugins",
-                "quarantine_dir": "/opt/quarantine/wp_plugins",
+                "quarantine_service": False,
                 "trusted_plugins_path": "/opt/swarm/guard/trusted_plugins.json",
                 "enforce": False,
                 "interval": 15,
@@ -644,7 +644,7 @@ matrix_directive = {
                         "plugin.guard.restore_plugin@cmd_restore_plugin",
                         "plugin.guard.block@cmd_toggle_block",
                         "plugin.guard.quarantine@cmd_quarantine_plugin",
-                        "plugin.guard.delete_quarantined@cmd_delete_quarantined_plugin"
+                        "plugin.guard.archive@cmd_archive_plugin"
                     ],
                     "scope": ["parent", "any"],
                     "priority": {"default": 10}
@@ -759,7 +759,7 @@ matrix_directive = {
                     "/matrix/universes"
                 ],
 
-                "quarantine_root": "/matrix/quarantine",
+                "quarantine_roots": [],
 
                 # Safety first → dry run ON until verified
                 "dry_run": True,
@@ -797,8 +797,7 @@ matrix_directive = {
 
                             "tripwire.guard.list_alerts@cmd_list_alerts",
                             "tripwire.guard.restore_item@cmd_restore_item",
-                            "tripwire.guard.restore_all@cmd_restore_all",
-                            "tripwire.guard.delete_alert@cmd_delete_alert",
+                            "tripwire.guard.archive@cmd_archive",
                             "tripwire.guard.reset@cmd_tripwire_reset"
                         ],
                         "scope": ["parent", "any"],

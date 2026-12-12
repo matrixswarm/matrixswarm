@@ -4,7 +4,7 @@ from .mixin.service_roles_mixin import ServiceRolesMixin
 
 from PyQt6.QtWidgets import (
     QWidget, QLabel, QLineEdit,
-    QCheckBox, QSpinBox, QFormLayout
+    QCheckBox, QSpinBox, QFormLayout, QMessageBox
 )
 
 
@@ -31,12 +31,13 @@ class WordpressPluginGuard(BaseEditor, ServiceRolesMixin):
             cfg.get("plugin_dir", "/var/www/html/wp-content/plugins")
         )
 
-        self.snapshot_root = QLineEdit(
-            cfg.get("snapshot_root", "/opt/swarm/guard/snapshots")
-        )
-
-        self.quarantine_dir = QLineEdit(
-            cfg.get("quarantine_dir", "/opt/quarantine/wp_plugins")
+        self.snapshot_root = QLineEdit(cfg.get("snapshot_root", ""))
+        self.snapshot_root.setPlaceholderText("Agent static storage or existing legacy baseline")
+        self.quarantine_service = QCheckBox("Allow Railgun to provision plugin quarantine")
+        self.quarantine_service.setChecked(cfg.get("quarantine_service") is True)
+        self.quarantine_service.setToolTip(
+            "Only direct child plugin directories can be moved. Restore requires a signed Phoenix approval. "
+            "Redeploy after changing this setting."
         )
 
         self.site_id = QLineEdit(
@@ -48,17 +49,21 @@ class WordpressPluginGuard(BaseEditor, ServiceRolesMixin):
         self.interval.setValue(int(cfg.get("interval", 30)))
 
         self.enforce = QCheckBox("Enforce quarantine")
-        self.enforce.setChecked(bool(cfg.get("enforce", False)))
+        self._load_saved_bool(self.enforce, cfg.get("enforce", False))
 
-        self.block_new = QCheckBox("Block new/untracked plugins")
-        self.block_new.setChecked(bool(cfg.get("block_new", False)))
+        self.block_new = QCheckBox("Quarantine new/untracked plugins")
+        self._load_saved_bool(self.block_new, cfg.get("block_new", False))
 
         self.read_only = QCheckBox("Read only / no writes")
-        self.read_only.setChecked(bool(cfg.get("read_only", False)))
+        self._load_saved_bool(self.read_only, cfg.get("read_only", False))
 
         general_layout.addRow("Plugin Directory:", self.plugin_dir)
         general_layout.addRow("Snapshot Root:", self.snapshot_root)
-        general_layout.addRow("Quarantine Root:", self.quarantine_dir)
+        general_layout.addRow(self.quarantine_service)
+        warning = QLabel("Approve known plugins before enabling automatic quarantine. Both enforcement modes "
+                         "can move every untracked plugin. Saved panel settings override these defaults.")
+        warning.setWordWrap(True)
+        general_layout.addRow(warning)
         general_layout.addRow("Site ID:", self.site_id)
         general_layout.addRow("Scan Interval (sec):", self.interval)
         general_layout.addRow(self.enforce)
@@ -101,34 +106,57 @@ class WordpressPluginGuard(BaseEditor, ServiceRolesMixin):
         self.layout.addRow(QLabel("🔗 Service Manager Roles"))
 
         default_roles = [
-            "wordpress_plugin_guard.status@cmd_list_alert_status",
-            "wordpress_plugin_guard.list_plugins@cmd_list_plugins",
-            "wordpress_plugin_guard.snapshot_plugins@cmd_snapshot_plugins",
-            "wordpress_plugin_guard.snapshot_plugin@cmd_snapshot_plugin",
-            "wordpress_plugin_guard.snapshot_untracked@cmd_snapshot_untracked",
-            "wordpress_plugin_guard.disapprove_plugin@cmd_disapprove_plugin",
-            "wordpress_plugin_guard.enforce@cmd_enforce",
-            "wordpress_plugin_guard.block@cmd_toggle_block",
-            "wordpress_plugin_guard.quarantine@cmd_quarantine_plugin",
-            "wordpress_plugin_guard.restore@cmd_restore_plugin",
-            "wordpress_plugin_guard.delete_quarantined@cmd_delete_quarantined_plugin",
+            "plugin.guard.status@cmd_list_alert_status",
+            "plugin.guard.list_plugins@cmd_list_plugins",
+            "plugin.guard.snapshot@cmd_snapshot_plugins",
+            "plugin.guard.snapshot_plugin@cmd_snapshot_plugin",
+            "plugin.guard.snapshot_untracked@cmd_snapshot_untracked",
+            "plugin.guard.disapprove_plugin@cmd_disapprove_plugin",
+            "plugin.guard.enforce@cmd_enforce",
+            "plugin.guard.block@cmd_toggle_block",
+            "plugin.guard.quarantine@cmd_quarantine_plugin",
+            "plugin.guard.archive@cmd_archive_plugin",
+            "plugin.guard.restore_plugin@cmd_restore_plugin",
         ]
 
         cfg.setdefault("service-manager", [{"role": default_roles}])
+        # Known legacy role names never matched the Phoenix service requests.
+        services = cfg.get("service-manager")
+        if isinstance(services, list) and services and isinstance(services[0], dict):
+            roles = services[0].get("role")
+            if isinstance(roles, list) and all(isinstance(r, str) for r in roles):
+                names = {r.split("@")[1]: r for r in default_roles}
+                services[0]["role"] = [
+                    names.get(r.partition("@")[2], r) if r.startswith("wordpress_plugin_guard.") else r
+                    for r in roles if not r.endswith("@cmd_delete_quarantined_plugin")
+                ]
+                updated = services[0]["role"]
+                if ("plugin.guard.quarantine@cmd_quarantine_plugin" in updated
+                        and "plugin.guard.archive@cmd_archive_plugin" not in updated):
+                    updated.append("plugin.guard.archive@cmd_archive_plugin")
         self._build_roles_section(cfg)
 
     def _save(self):
-        roles = self._collect_roles()
+        roles = [role for role in self._collect_roles() if not role.endswith("@cmd_delete_quarantined_plugin")]
+        plugin_dir = self.plugin_dir.text().strip()
+        if self.quarantine_service.isChecked():
+            from matrix_gui.modules.railgun.remote_shell import validate_quarantine_root
+            try:
+                plugin_dir = validate_quarantine_root(plugin_dir, kind="plugin")
+            except ValueError as exc:
+                QMessageBox.warning(self, "Plugin directory", str(exc))
+                return
+        self.node.config.pop("quarantine_dir", None)
 
         self.node.config.update({
-            "plugin_dir": self.plugin_dir.text().strip(),
+            "plugin_dir": plugin_dir,
             "snapshot_root": self.snapshot_root.text().strip(),
-            "quarantine_dir": self.quarantine_dir.text().strip(),
+            "quarantine_service": self.quarantine_service.isChecked(),
             "site_id": self.site_id.text().strip() or "site1",
             "interval": int(self.interval.value()),
-            "enforce": self.enforce.isChecked(),
-            "block_new": self.block_new.isChecked(),
-            "read_only": self.read_only.isChecked(),
+            "enforce": self._saved_bool(self.enforce, "enforce"),
+            "block_new": self._saved_bool(self.block_new, "block_new"),
+            "read_only": self._saved_bool(self.read_only, "read_only"),
 
             # routing
             "alert_to_role": self.alert_to_role.text().strip() or "hive.alert",

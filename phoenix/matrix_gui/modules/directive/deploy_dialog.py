@@ -1,6 +1,7 @@
 # Authored by Daniel F MacDonald & ChatGPT-5
 from PyQt6 import QtWidgets, QtCore
 from matrix_gui.modules.railgun.request_identity import request_scope_key
+from matrix_gui.modules.railgun.quarantine_approval import approve_quarantine
 from matrix_gui.util.exception_diagnostics import log_exception_locations
 from matrix_gui.modules.railgun.control_worker import ControlSessionWorker
 from matrix_gui.modules.railgun.ssh_support import (
@@ -10,7 +11,7 @@ from matrix_gui.modules.railgun.remote_shell import (
     build_remote_matrixd_command,
     default_linux_user,
     describe_runtime_capabilities,
-    derive_runtime_capabilities,
+    deployment_runtime_capabilities,
     mcp_worker_linux_user,
     validate_linux_user,
     validate_remote_token,
@@ -337,12 +338,7 @@ class DeployDialog(QtWidgets.QDialog):
 
             universe = validate_remote_token(universe, "Universe name")
 
-            stored_agents = self.deployment.get("agents", {})
-            runtime_capabilities = (
-                derive_runtime_capabilities(stored_agents)
-                if stored_agents
-                else self.deployment.get("runtime_capabilities") or {}
-            )
+            runtime_capabilities = deployment_runtime_capabilities(self.deployment)
             request_id = None
             if action != "stop":
                 if not retry and QtWidgets.QMessageBox.question(
@@ -351,6 +347,11 @@ class DeployDialog(QtWidgets.QDialog):
                     QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
                     QtWidgets.QMessageBox.StandardButton.No,
                 ) != QtWidgets.QMessageBox.StandardButton.Yes:
+                    return
+                if not retry and not approve_quarantine(
+                    self, runtime_capabilities, host=host,
+                    universe=universe, linux_user=linux_user,
+                ):
                     return
                 if self.vault_connection is None:
                     self.output.append("[BLOCKED] The session vault connection is unavailable; nothing was sent.")

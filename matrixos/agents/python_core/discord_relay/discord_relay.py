@@ -21,12 +21,13 @@ import asyncio
 from Crypto.PublicKey import RSA
 
 from core.python_core.boot_agent import BootAgent
+from core.python_core.mixin.alert_gateway import AlertGatewayMixin
 from core.python_core.utils.swarm_sleep import interruptible_sleep
 from core.python_core.class_lib.packet_delivery.utility.encryption.utility.identity import IdentityObject
 from core.python_core.class_lib.packet_delivery.utility.security.packet_security import wrap_packet_securely
 from core.python_core.utils.crypto_utils import pem_fix
 
-class Agent(BootAgent):
+class Agent(AlertGatewayMixin, BootAgent):
     """Relay swarm alerts to Discord with optional signed payload encryption."""
 
     ENCRYPTED_ALERT_MARKER = "MATRIXSWARM-ENCRYPTED-ALERT-V1"
@@ -55,7 +56,7 @@ class Agent(BootAgent):
         else:
             self.channel_id = 0
 
-        self.alerts_enabled = bool(config.get("alerts_enabled", True))
+        self.init_alert_gateway(config)
         self.encrypt_alerts = bool(config.get("encrypt_alerts", False))
         self.packet_ttl = int(config.get("packet_ttl") or 3600)
         self._serial_num = self.tree_node.get("serial")
@@ -228,8 +229,7 @@ class Agent(BootAgent):
         """
         Receives a unified alert packet and renders the best format available.
         """
-        if not getattr(self, "alerts_enabled", True):
-            self.log("[DISCORD] Alert delivery is disabled.", level="INFO")
+        if not self.admit_alert(identity):
             return
 
         try:
@@ -449,6 +449,7 @@ class Agent(BootAgent):
             # normal operation — worker emits a beacon too (fast path)
             # keep short sleep so die.cookie is responsive
             self._emit_beacon()
+            self.handle_gateway_config(config, identity)
             interruptible_sleep(self, 2)
             return
 

@@ -1099,8 +1099,8 @@ class BootAgent(PacketFactoryMixin, PacketDeliveryFactoryMixin, PacketReceptionF
     def _throttled_worker_anchored(self, config_fd):
         config_path = os.path.join(self.path_resolution["comm_path_resolved"], "config")
         fpath=None
-        identity=None
-        last_dir_mtime = os.fstat(config_fd).st_mtime_ns
+        one_at_a_time = getattr(self, "one_config_per_cycle", False)
+        last_dir_mtime = None if one_at_a_time else os.fstat(config_fd).st_mtime_ns
         last_worker_cycle_execution = 0
         try:
 
@@ -1134,13 +1134,13 @@ class BootAgent(PacketFactoryMixin, PacketDeliveryFactoryMixin, PacketReceptionF
                     continue
 
                 config={}
+                identity = None
                 _config = {} #temp config
 
                 try:
 
-                    #ON EXECUTION, THIS WILL SCOOP UP ALL THE CONFIG PACKETS
-                    #BUT  ONLY SEND THE LAST ONE TO THE WORKER METHOD
-                    #AND DELETE THE REST OF THE PACKETS
+                    # Snapshot-style agents keep the last config. Request/reply
+                    # workers leave subsequent packets queued for the next cycle.
                     current_dir_mtime = os.fstat(config_fd).st_mtime_ns
                     if current_dir_mtime != last_dir_mtime:
                         last_dir_mtime = current_dir_mtime
@@ -1160,23 +1160,25 @@ class BootAgent(PacketFactoryMixin, PacketDeliveryFactoryMixin, PacketReceptionF
 
                             fpath = os.path.join(config_path, fname)  # get the file's path
 
+                            if ra.get_error_success() or packet is None:
+                                self.log("Could not receive worker configuration.", level="WARN")
+                                continue
                             _config = packet.get_packet()
 
-                            if ra.get_error_success() or packet is None:
-                                self.log(f"Failed to receive data from reception agent or error: {ra.get_error_success_msg()}.")
-
                             if self.debug.is_enabled():
-                                self.log(f"config: path: {fpath} {config}")
+                                self.log(f"config: path: {fpath}")
 
                             self._unlink_received_entry(config_fd, fname, identity_at_read)
 
-                            identity = ra.get_identity()
-
                             if isinstance(_config, dict):
                                 config = _config.copy()
+                                identity = ra.get_identity()
+                                if one_at_a_time:
+                                    last_dir_mtime = None
+                                    break
 
                 except Exception as e:
-                    self.log(f"config {config}", error=e)
+                    self.log("Could not process worker configuration.", error=e)
 
                 #AVOID SPAMMING LOGS
                 now = time.time()

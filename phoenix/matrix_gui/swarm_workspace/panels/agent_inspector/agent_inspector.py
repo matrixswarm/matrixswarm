@@ -8,7 +8,6 @@ from PyQt6.QtCore import Qt
 from matrix_gui.registry.registry_manager import RegistryManagerDialog
 from matrix_gui.swarm_workspace.panels.constraints.constraint_row_widget import ConstraintRowWidget
 from matrix_gui.core.emit_gui_exception_log import emit_gui_exception_log
-from matrix_gui.registry.object_classes import EDITOR_REGISTRY, PROVIDER_REGISTRY
 from .uid_line_edit import UIDLineEdit
 class AgentInspector(QWidget):
     """
@@ -96,15 +95,10 @@ class AgentInspector(QWidget):
         #button_row.addStretch()
         #main.addLayout(button_row)
 
-        # ADD CONSTRAINT BUTTON
-        #self.btn_add_constraint = QPushButton("+ Add Requirement")
-        #main.addWidget(self.btn_add_constraint)
-
         # Connections
         #self.btn_assign.clicked.connect(self._assign_selected)
         #self.btn_edit.clicked.connect(self._edit_selected)
         #self.btn_remove.clicked.connect(self._remove_selected)
-        #self.btn_add_constraint.clicked.connect(self._add_constraint)
 
         #self.deploy_btn.setAutoDefault(False)
         #self.deploy_btn.setDefault(False)
@@ -177,7 +171,8 @@ class AgentInspector(QWidget):
                 widget.deleteLater()
 
         # Rebuild rows
-        for c in self.node.get_constraints():
+        constraints = self.node.get_constraints()
+        for c in constraints:
             row = ConstraintRowWidget(
                 c,
                 edit_callback=self._edit_constraint,
@@ -203,6 +198,14 @@ class AgentInspector(QWidget):
                     row.edit_btn.hide()
 
             self.constraint_layout.addWidget(row)
+
+        # Saved swarms keep their original requirements. Only upgrade on assignment.
+        if (self.node.get_name() in {"telegram_relay", "discord_relay", "email_send"}
+                and not any(c.get("class") == "persistent_state" for c in constraints)):
+            add_key = QPushButton("Add gateway key (persistent_state)…")
+            add_key.setToolTip("Create or assign a dedicated persistent_state record for this gateway.")
+            add_key.clicked.connect(self._assign_gateway_key)
+            self.constraint_layout.addWidget(add_key)
 
     # ------------------------------------------------------------
     # ASSIGN EXISTING ROW
@@ -270,42 +273,22 @@ class AgentInspector(QWidget):
             return
         self._remove_constraint(row)
 
-    # ------------------------------------------------------------
-    # ADD CONSTRAINT → Direct Registry Popup
-    # ------------------------------------------------------------
-    def _add_constraint(self):
-        # Determine first class available
-
-        valid_classes = [
-            cls for cls in EDITOR_REGISTRY.keys()
-            if cls in PROVIDER_REGISTRY and PROVIDER_REGISTRY[cls] is not None
-        ]
-
-        if not valid_classes:
-            print("[Inspector] No valid classes found with providers.")
-            return
-
-        first_class = valid_classes[0]
+    def _assign_gateway_key(self):
+        node = self.node
 
         def assign_callback(cls_name, serial):
-            if not cls_name or not serial:
-                print("[Inspector] Add canceled – no provider selected.")
+            if node is not self.node or cls_name != "persistent_state" or not serial:
                 return
-
-            new_constraint = {
-                "class": cls_name,
-                "raw": {},
-                "serial": serial,
-                "auto": False,
-                "met": True,
-                "required": False
-            }
-            self.node.constraints.append(new_constraint)
+            if any(c.get("class") == cls_name for c in node.get_constraints()):
+                return
+            node.add_constraint(cls_name)
+            node.constraints[-1].update(serial=serial, met=True)
+            node.mark_dirty()
             self._constraints_changed()
 
         dlg = RegistryManagerDialog(
             parent=self,
-            class_lock=first_class,
+            class_lock="persistent_state",
             assign_callback=assign_callback
         )
         dlg.exec()

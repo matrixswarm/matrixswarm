@@ -13,13 +13,14 @@ from Crypto.PublicKey import RSA
 
 from agents.python_core.email_send.factory.email_queue_manager import EmailQueueManager
 from core.python_core.boot_agent import BootAgent
+from core.python_core.mixin.alert_gateway import AlertGatewayMixin
 from core.python_core.class_lib.packet_delivery.utility.encryption.utility.identity import IdentityObject
 from core.python_core.class_lib.packet_delivery.utility.security.packet_security import wrap_packet_securely
 from core.python_core.class_lib.processes.thread_launcher import ThreadLauncher
 from core.python_core.utils.crypto_utils import pem_fix
 
 
-class Agent(BootAgent):
+class Agent(AlertGatewayMixin, BootAgent):
     """Relay swarm alerts to email, with optional signed payload encryption."""
 
     ENCRYPTED_ALERT_SUBJECT = "MatrixSwarm Encrypted Alert"
@@ -29,6 +30,7 @@ class Agent(BootAgent):
         super().__init__()
         self.thread_launcher = None
         self.queue = None
+        self._emit_beacon = self.check_for_thread_poke("worker", timeout=60, emit_to_file_interval=10)
         self._peer_pub_key_pem = None
         self._signing_key_obj = None
         self._serial_num = self.tree_node.get("serial")
@@ -50,7 +52,7 @@ class Agent(BootAgent):
             # This switch protects the message inside the already encrypted SMTP
             # connection. It intentionally applies only to swarm alerts; the
             # explicit send_email service keeps its caller-supplied message.
-            self.alerts_enabled = bool(cfg.get("alerts_enabled", True))
+            self.init_alert_gateway(cfg)
             self.encrypt_alerts = bool(cfg.get("encrypt_alerts", False))
             self._configure_alert_security(cfg)
 
@@ -67,6 +69,10 @@ class Agent(BootAgent):
 
         except Exception as e:
             self.log(error=e, level="ERROR")
+
+    def worker(self, config=None, identity: IdentityObject = None):
+        self._emit_beacon()
+        self.handle_gateway_config(config, identity)
 
     def _configure_alert_security(self, cfg: dict) -> None:
         """Load explicit packet-encryption material without weakening boot."""
@@ -199,8 +205,7 @@ class Agent(BootAgent):
 
     def cmd_send_alert_msg(self, content: dict, packet, identity: IdentityObject = None):
         """Format a swarm alert and enqueue plaintext or a secure envelope."""
-        if not getattr(self, "alerts_enabled", True):
-            self.log("[EMAIL] Alert delivery is disabled.", level="INFO")
+        if not self.admit_alert(identity):
             return
 
         if not self._email_queue_ready():
