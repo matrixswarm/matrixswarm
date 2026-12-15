@@ -97,6 +97,24 @@ Set-Location 'C:\Users\pete\PycharmProjects\phoenix_gui'
    the displayed scopes you intended. No typed “approved” reply is needed if
    the decision arrives within the tool's 45-second wait.
 
+## Read-only workspace
+
+After the AI client opens an approved session, Phoenix opens an **AI** tab for
+that deployment. Wait for the verified swarm boot, then use **Collect evidence**
+to read inventory, inspect the swarm, or read a saved agent’s logs. The available
+controls follow the approval for that connection. **Cancel** stops the local
+read and discards its pending result. **Copy question for AI client** copies the
+question and target identifiers. Paste it into the connected client to run it
+there. The workspace displays the latest approved diagnostic evidence.
+
+For the Log Health restart check, record a baseline from a test swarm, then use
+the existing manual operator control to restart only Log Health. In AI Mode,
+collect Matrix logs, Log Health logs and inventory from that same deployment.
+Compare the restart request, cleanup, replacement spawn and heartbeat. Report
+the last stage supported by the evidence and leave recovery unconfirmed if the
+heartbeat cannot be tied to the replacement. Repeat with Phoenix running on
+each test OS. The AI workspace has no restart action.
+
 ## Gemma prompt
 
 > Use the phoenix-term-ops skill and Phoenix Terminal MCP tools. Request access
