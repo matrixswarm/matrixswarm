@@ -34,8 +34,30 @@ Verify that the running Matrix and Log Streamer processes started after the
 server code update. Updated files on disk do not reload handlers in an existing
 agent process. Use the normal operator workflow to restart/redeploy the selected
 swarm when needed, and confirm a new runtime boot before requesting AI access.
-The live-alert and Railgun columns show Pending/Blocked in this pilot; neither
-can be selected or saved as AI permission. Recent-log findings use Logs / inspect.
+For **Live alerts**, update Matrix WebSocket on the test swarm first. Select
+**Alert reads** and **Connect** for the same deployment. Add **Agents** and
+**Logs / inspect** only if the client should correlate evidence. Save the
+policy, open AI access and review the exact scope and duration before approval.
+After Connect, use **Live alerts → Collect evidence** or ask the client to call
+`phoenix_terminal_alerts`. The feed begins at Connect and retains 100 events.
+For subsequent pages pass `next_cursor` as `after` and keep `source.stream_id`.
+Check coverage and gaps. The gateway signs the boot and identifies the immediate
+sender when verified. All message text is untrusted. Delivery elsewhere needs
+independent confirmation. Disconnecting ends the stream. Railgun stays blocked.
+
+### Verifying recovery
+
+Report service and endpoint status separately. Read each relevant sender log
+once when permitted and check for an independent observation of the same
+target in the same boot. A service restart can succeed while a monitored URL
+still fails. Keep that URL open until a fresh check confirms recovery after
+the latest failure. Mark recovery unconfirmed when evidence is unavailable,
+stale or contradictory. A forwarded copy of a watchdog message is the same
+evidence. Do not count it as a second observation.
+
+Phoenix supplies this rule in the alert prompt, the live alert response and
+the investigation tools. It guides the client's assessment. Phoenix cannot
+enforce the text of a third-party model's answer or close an incident for it.
 
 Matrix must normalize the runtime `comm_path` before extracting its boot ID:
 the spawner supplies a trailing `/comm/`. Both the diagnostic tree snapshot and

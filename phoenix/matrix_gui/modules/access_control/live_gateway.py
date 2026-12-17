@@ -18,7 +18,7 @@ from .inspection_workspace import InspectionWorkspace
 from .models import AccessDenied, Permission, Target
 
 
-SUPPORTED = frozenset({"swarms.list", "agents.list", "logs.read", "sessions.list", "sessions.open"})
+SUPPORTED = frozenset({"swarms.list", "agents.list", "logs.read", "alerts.read", "sessions.list", "sessions.open"})
 
 
 def _load_terminal():
@@ -38,7 +38,7 @@ def _load_terminal():
 
 
 _load_terminal()
-from phoenix_terminal.connection_broker import TerminalConnectionBroker, TerminalSnapshot
+from phoenix_terminal.connection_broker import TerminalConnectionBroker, TerminalSnapshot, _exact_params, _plain
 from phoenix_terminal.connection_approval import ApprovalResource
 from phoenix_terminal.bridge.qt_dispatcher import QtBridgeDispatcher
 from phoenix_terminal.terminal_server import TerminalRequestServer
@@ -177,6 +177,29 @@ class LiveConnectionBroker(TerminalConnectionBroker):
                 or not isinstance(params.get("client_secret"), str)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{43}", params["client_secret"])):
             raise AccessDenied("Invalid MCP client credential")
+        if method == "alerts.read":
+            # Unlike Terminal's local buffer this requires a signed network
+            # read. Never hold the broker lock over transport or Qt calls.
+            names = {"request_id", "client_secret", "deployment_id", "after", "limit"}
+            if isinstance(params, dict) and "stream_id" in params:
+                names.add("stream_id")
+            _exact_params(params, names)
+            dep_id = _plain(params["deployment_id"], "Deployment ID", maximum=256)
+            after, limit, stream = params["after"], params["limit"], params.get("stream_id")
+            if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 200:
+                raise ValueError("Use a nonnegative cursor and a page size from 1 to 200")
+            if (stream is not None or after) and (
+                    not isinstance(stream, str) or not re.fullmatch(r"[a-f0-9]{32}", stream)):
+                raise ValueError("Use the current stream_id or restart with after=0")
+            with self._lock:
+                self._expire_locked()
+                record = self._record_for(params["request_id"], params["client_secret"])
+                if self._closed or record.state != "approved" or not any(
+                        r.deployment_id == dep_id and method in r.operations for r in record.request.resources):
+                    raise AccessDenied("Alert access is not approved for this deployment")
+                lease = self._operation_lease(record, method, dep_id)
+            result = self.session_operations.alerts(dep_id, lease, after, limit, stream)
+            return self.guard_result(method, params, result)
         value = super().handle(method, params)
         if method == "connection.disconnect":
             with self._lock:
@@ -194,7 +217,7 @@ class LiveConnectionBroker(TerminalConnectionBroker):
                 record = self._record_for(params["request_id"], params["client_secret"])
                 self._operation_lease(record, method, params["deployment_id"]).commit()
                 grant = self.grants[params["request_id"]]
-                if method in {"swarms.list", "agents.list", "logs.read", "swarm.inspect", "sessions.open"}:
+                if method in {"swarms.list", "agents.list", "logs.read", "alerts.read", "swarm.inspect", "sessions.open"}:
                     binding = result.get("session_binding")
                     if binding is None or not self.session_operations.current(
                             params["deployment_id"], grant.connection_id, binding):
@@ -264,7 +287,9 @@ class _Sessions:
                     session_id = uuid.uuid4().hex
                     inventory = _Lease(runtime.broker, lease.request_id, ("agents.list",), dep_id)
                     logs = _Lease(runtime.broker, lease.request_id, ("logs.read",), dep_id)
-                    allowed = {method for method, grant in (("agents.list", inventory), ("logs.read", logs))
+                    alerts = _Lease(runtime.broker, lease.request_id, ("alerts.read",), dep_id)
+                    allowed = {method for method, grant in (("agents.list", inventory), ("logs.read", logs),
+                                                            ("alerts.read", alerts))
                                if grant()}
                     if {"agents.list", "logs.read"} <= allowed:
                         allowed.add("swarm.inspect")
@@ -273,7 +298,8 @@ class _Sessions:
                         target.expected if "logs.read" in allowed else (), allowed,
                         lambda method, agent: runtime.workspace_read(key, method, agent),
                     )
-                    session = SessionDiagnostics(target, session_id, lease, runtime)
+                    session = SessionDiagnostics(target, session_id, lease, runtime,
+                                                 alert_lease=alerts if "alerts.read" in allowed else None)
                     try:
                         session.start()
                     except Exception:
@@ -320,10 +346,7 @@ class LiveGateway(QObject):
                 if not ops:
                     continue
                 target = None
-                if set(ops) & {"swarms.list", "agents.list", "logs.read"}:
-                    target = live_target(data, dep_id)
-                    targets[dep_id] = target
-                elif "sessions.open" in ops:
+                if set(ops) & {"swarms.list", "agents.list", "logs.read", "alerts.read", "sessions.open"}:
                     target = live_target(data, dep_id)
                     targets[dep_id] = target
                 resources.append(ApprovalResource(dep_id, item["deployment"].get("label") or dep_id,
@@ -338,7 +361,7 @@ class LiveGateway(QObject):
         self.dispatcher = QtBridgeDispatcher(_Sessions(self), timeout_seconds=5)
         self.dispatcher.setParent(self)
         handlers = {"swarms.list": self.remote.inventory, "agents.list": self.remote.agents,
-                    "logs.read": self.remote.logs, "swarm.inspect": self.remote.inspect,
+                    "alerts.read": self.remote.alerts, "logs.read": self.remote.logs, "swarm.inspect": self.remote.inspect,
                     "sessions.list": self._sessions, "sessions.open": self._sessions}
         self.broker = LiveConnectionBroker(vault, snapshot, handlers)
         self.broker.session_operations = self.remote
@@ -415,6 +438,7 @@ class LiveGateway(QObject):
             "agents.list": ("agents.list",),
             "swarm.inspect": ("agents.list", "logs.read"),
             "logs.read": ("logs.read",),
+            "alerts.read": ("alerts.read",),
         }.get(method)
         if actions is None:
             return
@@ -433,6 +457,8 @@ class LiveGateway(QObject):
                 lease.commit()
                 if method == "logs.read":
                     result = self.remote.logs(dep_id, agent_id, lease)
+                elif method == "alerts.read":
+                    result = self.remote.alerts(dep_id, lease)
                 elif method == "agents.list":
                     result = self.remote.agents(dep_id, lease)
                 else:
@@ -468,7 +494,7 @@ class LiveGateway(QObject):
 
     def _dispatch(self, method, params):
         result = self.broker.handle(method, params)
-        if method in {"swarms.list", "agents.list", "logs.read", "swarm.inspect"}:
+        if method in {"swarms.list", "agents.list", "logs.read", "alerts.read", "swarm.inspect"}:
             with self.broker._lock:
                 record = self.broker._record_for(params["request_id"], params["client_secret"])
                 lease = self.broker._operation_lease(record, method, params["deployment_id"])

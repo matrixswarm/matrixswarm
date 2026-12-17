@@ -18,6 +18,7 @@ import argparse
 import psutil
 import re
 import secrets
+import subprocess
 
 from pathlib import Path
 from Crypto.Cipher import AES
@@ -687,6 +688,12 @@ def kill_universe(base, universe, cleanup=False,
         if ok:
             removed_all = cleanup and delete_directive_with_key
             fence.write_state("STOPPED", None, None if removed_all else previous["boot_id"])
+            # Cover administrative kill, Swarms and teardown as well as Railgun.
+            # Never execute a helper from a caller-provided --base.
+            if base == "/matrix" and os.geteuid() == 0 and Path("/etc/matrixswarm/guard-access").is_dir():
+                subprocess.run(["/matrix/.venv/bin/python3", "-I", "-B",
+                                "/matrix/scripts/matrix-guard-access", "--stop", universe],
+                               check=True, stdin=subprocess.DEVNULL)
         return ok
 
 

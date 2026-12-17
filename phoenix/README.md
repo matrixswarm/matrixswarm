@@ -52,12 +52,47 @@ starts, but does not restart running agents, update pinned source hashes, or
 change embedded clown-car copies. Install the updated MatrixOS publisher before
 using it.
 
-WordPress Plugin Guard requires the swarm service account to have the access it
-needs to its configured plugin, quarantine, and snapshot directories. Provision
-that access before deployment; Railgun no longer changes WordPress ACLs
-automatically. If an earlier deployment left an ACL manifest at
-`/etc/matrixswarm/capabilities/<swarm-user>.wordpress-acl`, review and reconcile
-those permissions and the manifest before deploying again.
+**Tripwire and WordPress monitoring permissions**
+
+Install the updated MatrixOS scripts (including `matrix-guard-access` and
+`matrixd`) and the Linux `acl` package before using managed directory access.
+These permissions are optional and off by default.
+
+1. In Workspace, edit Tripwire Lite → Watch Paths and select `grant_read` on
+   each required directory, or select **Request plugin directory read access**
+   in WordPress Plugin Guard. Choose the narrowest directory possible, such as
+   `/sites/example/public_html/module/Wip` or `/var/www/blog/wp-content/plugins`.
+2. Review the host, universe, Linux account, requesting agent and paths in
+   Railgun. **Every native agent running under that account shares the access.**
+   For isolation, deploy the guard in a separate universe with its own account.
+3. Railgun checks access as the account and requests only missing directory
+   read and traversal rights. It never grants site writes or changes parent,
+   child or default ACLs. Parent traversal, nested directory and required file
+   access must already exist. Managed paths must be real directories under
+   `/sites/<site>/public_html` or `/var/www/<site>`. The only supported link is
+   a root-owned `public_html` pointing to `releases/<version>` in a root-owned
+   site directory without group or other write access. Cleanup uses the original
+   physical directory even if the release changes. For a restricted tree, list
+   each required directory separately, including any restricted parent. Select
+   `watch_dirs` and leave `watch_files` off for directory events alone.
+   WordPress requires a `wp-content/plugins` suffix and a link-free plugin tree.
+   Each managed check is limited to 50,000 entries and 12 seconds. Railgun
+   warns about inaccessible unmanaged Tripwire web paths (first 32). Check
+   Tripwire's watch summary for actual coverage.
+4. For a new WordPress baseline, **Use agent storage only** skips legacy lookup.
+   Check for an existing baseline first. This option never migrates snapshots.
+   Keep enforcement and blocking of new plugins off while reviewing a baseline.
+   Quarantine uses its own signed helper policy. Restoring an item needs separate
+   approval in Phoenix.
+
+A newly granted directory can only be scanned after access is applied. If
+that check or launch fails, Railgun attempts to undo new grants. Removing a
+request and redeploying, or stopping via Railgun or administrative MatrixD kill,
+restores managed ACLs. A crash or power loss can leave grants in place until
+cleanup. Changed ACLs or replaced directories require administrator review
+against the journal in `/etc/matrixswarm/guard-access/`. Review and reconcile
+any earlier `/etc/matrixswarm/capabilities/<swarm-user>.wordpress-acl` manifest
+before redeploying.
 
 When reusing a universe, agent IDs must contain only letters, digits, `_`, or
 `-`, so MatrixOS can reliably identify and stop the previous agents. Obsolete
@@ -256,6 +291,14 @@ matrixd list <- command on server
 
 Phoenix shows them in tree view with live updates.
 Click an agent → inspect threads, spawn count, flip-tripping alerts, and configuration.
+
+### Adding an agent to an existing swarm
+
+Open the swarm in the Workspace, add the agent under its intended parent, and
+configure its roles and connections. Check that the host has the required
+packages, files and permissions. Save the deployment and redeploy with Railgun.
+The cockpit no longer supports live agent injection. Hotswap and Replace Source
+remain available for updating existing agents.
 
 ### Creating a Deployment Directive in Phoenix
 

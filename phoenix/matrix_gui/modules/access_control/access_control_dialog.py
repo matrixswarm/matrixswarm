@@ -4,9 +4,10 @@ from pathlib import Path
 
 from PyQt6.QtCore import QTimer, Qt
 from PyQt6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-    QPushButton, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QInputDialog)
+    QPushButton, QScrollArea, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QInputDialog)
 
 from matrix_gui.core.event_bus import EventBus
+from matrix_gui.modules.vault.terminal_access_policy import TerminalAccessPolicyError
 from matrix_gui.core.panel.home.terminal_access_controls import TerminalAccessControls
 from matrix_gui.modules.vault.services.vault_core_singleton import VaultCoreSingleton
 
@@ -23,7 +24,7 @@ class AccessControlDialog(QDialog):
                         "Normal Mode — configure here, then close and reopen the vault in AI Mode.")
         notice.setWordWrap(True)
         layout.addWidget(notice)
-        tabs = QTabWidget()
+        self.tabs = tabs = QTabWidget()
         layout.addWidget(tabs)
         policy_page = QWidget()
         policy_layout = QVBoxLayout(policy_page)
@@ -33,14 +34,23 @@ class AccessControlDialog(QDialog):
         import_button = QPushButton("Load prior Terminal selections for review")
         import_button.clicked.connect(self._load_prior)
         policy_layout.addWidget(import_button)
-        tabs.addTab(policy_page, "Policy")
+        self.policy_scroll = QScrollArea()
+        self.policy_scroll.setWidgetResizable(True)
+        self.policy_scroll.setWidget(policy_page)
+        tabs.addTab(self.policy_scroll, "Policy")
 
         live_page = QWidget()
         live_layout = QVBoxLayout(live_page)
-        guidance = QLabel("Use the same client data directory configured in Hermes. Close the separate Terminal console first. Phoenix presents each approval request here; closing this settings window keeps AI access open.")
+        guidance = QLabel("Use the same client data directory configured in your AI client. Close the separate Terminal console first. Phoenix presents each approval request here; closing this settings window keeps AI access open.")
         guidance.setWordWrap(True)
         live_layout.addWidget(guidance)
-        default_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "PhoenixTerminal"
+        try:
+            from .live_gateway import _load_terminal
+            _load_terminal()
+            from phoenix_terminal.cli import default_data_dir
+            default_dir = default_data_dir()
+        except ImportError:  # Standalone GUI without the optional Terminal package.
+            default_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "PhoenixTerminal"
         self.directory = QLineEdit(os.environ.get("PHOENIX_TERMINAL_DATA_DIR", str(default_dir)))
         self.directory.setPlaceholderText("Hermes Phoenix Terminal client data directory")
         live_layout.addWidget(self.directory)
@@ -84,7 +94,7 @@ class AccessControlDialog(QDialog):
         tabs.addTab(credentials_page, "Credentials")
 
         coverage = QLabel(
-            "Enabled adapters: live Phoenix read-only sessions, agent tree, process/thread/spawn observations, work progress, recent logs and combined inspection. Reads use the saved WSS/HTTPS connectors; no SSH fallback. Updated Matrix, Log Streamer and core diagnostic code are required on the server.\n\n"
+            "Enabled adapters: live Phoenix read-only sessions, agent tree, process/thread/spawn observations, work progress, recent logs, combined inspection and optional current-boot alerts. Alerts require an updated Matrix WebSocket. Reads use the saved WSS/HTTPS connectors; no SSH fallback. Updated Matrix, Log Streamer and core diagnostic code are required on the server.\n\n"
             "Gateway checks: MCP ingress → current vault policy and targets → operator-approved signed grant → bounded read admission → verified callback sender and request/session/boot binding → lease check before result disclosure → Qt view update.\n\n"
             "Blocked in AI Mode: ordinary Connect subprocesses, Deploy, Registry edits, Swarms stop, Railgun operations, dynamic agent commands, custom panels and legacy session IPC. These require explicit typed adapters before they can be enabled.\n\n"
             "Kill switch revokes first, closes AI tabs and prevents new operations. Already admitted remote reads or HTTP responses may finish; revocation cannot undo committed work. Evidence is sampled and is never release approval.\n\n"
@@ -123,9 +133,15 @@ class AccessControlDialog(QDialog):
                 raise PermissionError("Close the vault, then select AI Mode at the top of the unlock options")
             if self._runtime() and not self._runtime().closed:
                 return
+            self.controls.require_saved_ai_policy()
             from .live_gateway import LiveGateway
             self.cockpit._ai_gateway = LiveGateway(self.cockpit, self.vault, self.directory.text())
             self._refresh()
+        except TerminalAccessPolicyError as exc:
+            self.tabs.setCurrentIndex(0)
+            self.controls.summary.setText(
+                f"AI access stayed closed. {exc}\nReview the current deployment and click Save AI access policy.")
+            self.policy_scroll.ensureWidgetVisible(self.controls.save_button)
         except Exception as exc:
             QMessageBox.warning(self, "AI access could not open", str(exc))
 
@@ -164,7 +180,7 @@ class AccessControlDialog(QDialog):
             from phoenix_terminal.terminal_client import TerminalClientIdentity
             import secrets
             if not self.directory.text().strip():
-                raise ValueError("Select the Hermes client data directory first")
+                raise ValueError("Select the AI client data directory first")
             identity = TerminalClientIdentity(Path(self.directory.text()).expanduser().resolve())
             if identity.path.exists():
                 raise ValueError("A client identity already exists here. Use its approval request to enroll it, or select a separate client data directory.")

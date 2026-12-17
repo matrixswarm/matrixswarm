@@ -147,6 +147,8 @@ class Agent(OracleQueryMixin, EncryptedStateMixin, BootAgent):
 
         cmd_pk = self.get_delivery_packet("standard.command.packet")
         cmd_pk.set_data({"handler": "cmd_send_alert_msg"})
+        # The notification is already filled. Keep it valid across recipients.
+        cmd_pk.set_auto_fill_sub_packet(False)
         cmd_pk.set_packet(pk, "content")
 
         for ep in endpoints:

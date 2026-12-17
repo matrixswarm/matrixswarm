@@ -29,7 +29,7 @@ class HotswapTests(unittest.TestCase):
         # These unit tests exercise handler semantics in isolation. The
         # lifecycle guard itself is covered by the integration test suite.
         for name in ("_cmd_hotswap_agent", "_cmd_restart_subtree", "_handle_replace_agent",
-                     "_cmd_update_agent", "_handle_inject_agents"):
+                     "_cmd_update_agent"):
             method = getattr(module.Agent, name)
             setattr(self.agent, name, types.MethodType(method.__wrapped__, self.agent))
         self.agent.command_line_args = {"universal_id": "matrix", "universe": "test"}
@@ -94,16 +94,24 @@ class HotswapTests(unittest.TestCase):
         self.assertNotIn("config", self.node)
         self.agent.save_agent_tree_master.assert_not_called()
 
-    def test_injection_rejects_lifecycle_in_nested_node(self):
-        self.tree.has_node.return_value = True
-        self.tree.get_node.side_effect = lambda uid: {"universal_id": "parent"} if uid == "parent" else None
-        subtree = {"universal_id": "new", "name": "worker", "children": [
-            {"universal_id": "child", "name": "worker", "lifecycle_status": {"locked": True}}
-        ]}
-        result = self.agent._handle_inject_agents({"target_universal_id": "parent", "subtree": subtree}, {})
-        self.assertEqual(result["status"], "error")
+    def test_legacy_injection_is_rejected_before_any_tree_access(self):
+        self.agent.get_agent_tree_master.reset_mock()
+        node = {"universal_id": "new", "name": "worker"}
+        for request in ({"subtree": node}, {"subtree": [node, node]}, node,
+                        {"subtree": self.node, "push_live_config": True}):
+            with self.subTest(request=request):
+                self.agent.crypto_reply.reset_mock()
+                self.agent._cmd_inject_agents(dict(request, target_universal_id="parent",
+                                                   session_id="s", token="token"), {})
+                self.agent.crypto_reply.assert_called_once()
+                reply = self.agent.crypto_reply.call_args.kwargs
+                self.assertEqual(reply["response_handler"], "inject_dialog.result")
+                self.assertFalse(reply["payload"]["result"]["success"])
+                self.assertIn("Railgun", reply["payload"]["result"]["error"])
+        self.agent.get_agent_tree_master.assert_not_called()
         self.tree.insert_node.assert_not_called()
         self.agent.save_agent_tree_master.assert_not_called()
+        self.agent.commit_reap_mutation.assert_not_called()
 
     def test_completion_never_sends_success_when_save_fails(self):
         self.node["lifecycle_status"] = {"locked": True, "agent_status_callback": {"session_id": "s"}}

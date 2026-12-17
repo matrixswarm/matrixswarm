@@ -73,6 +73,8 @@ _RUNTIME_CAPABILITY_FIELDS = {
     "gatekeeper_secure_log",
     "wordpress",
     "quarantine",
+    "guard_reads",
+    "watch_checks",
     "mcp_worker",
     "log_read_scopes",
     "log_read_files",
@@ -249,6 +251,27 @@ def validate_quarantine_root(path, kind="file"):
     return path
 
 
+def _guard_reads(entries):
+    """Only explicit, bounded web directory requests can reach the ACL helper."""
+    if not isinstance(entries, list) or len(entries) > 32:
+        raise ValueError("Expected up to 32 guard directories")
+    result = []
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"uid", "kind", "path", "recursive", "files"}:
+            raise ValueError("Invalid monitoring request")
+        uid, kind = entry["uid"], entry["kind"]
+        if not isinstance(uid, str) or not _SAFE_REMOTE_TOKEN.fullmatch(uid) or kind not in ("watch", "plugin"):
+            raise ValueError("Invalid monitoring agent")
+        if any(type(entry[key]) is not bool for key in ("recursive", "files")):
+            raise ValueError("Invalid monitoring flags")
+        if kind == "plugin" and not (entry["recursive"] and entry["files"]):
+            raise ValueError("Plugin monitoring requires recursive file access")
+        validate_quarantine_root(entry["path"], "plugin" if kind == "plugin" else "file")
+        if entry not in result:
+            result.append(dict(entry))
+    return result
+
+
 def _quarantine_public_key(value, *, private=False):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -315,6 +338,8 @@ def _quarantine_grant(node, kind, roots):
 
 def _wordpress_capability(config):
     root = config.get("snapshot_root", "")
+    if type(config.get("use_agent_snapshots", False)) is not bool or (root and config.get("use_agent_snapshots")):
+        raise ValueError("Choose either a WordPress snapshot root or agent storage")
     plugin_dir = config.get("plugin_dir", "/var/www/html/wp-content/plugins")
     if isinstance(plugin_dir, str) and plugin_dir.startswith("/var/www/"):
         # Legacy monitor-only locations are read-only. The separate quarantine
@@ -344,8 +369,8 @@ def deployment_runtime_capabilities(record):
     if not agents:
         return {}
     derived = derive_runtime_capabilities(agents)
-    if derived.get("quarantine"):
-        raise ValueError("Redeploy to approve quarantine scopes before use")
+    if derived.get("quarantine") or derived.get("guard_reads"):
+        raise ValueError("Redeploy to approve guard permissions before use")
     return derived
 
 
@@ -415,9 +440,14 @@ def describe_runtime_capabilities(capabilities):
     for path in data["log_read_files"]:
         if path not in {"/var/log/secure", "/var/log/auth.log"} or not data["gatekeeper_secure_log"]:
             grants.append(f"READ {path}")
+    managed = set()
+    for entry in data.get("guard_reads", []):
+        if entry["kind"] == "plugin":
+            managed.add(entry["path"])
+        grants.append(f"READ/TRAVERSE shared account directory {entry['path']} ({entry['uid']})"[:512])
     for wordpress in _wordpress_sites(data["wordpress"]):
         for field, access in (("plugin_dir", "READ"), ("snapshot_root", "READ/WRITE")):
-            if not wordpress[field]:
+            if not wordpress[field] or wordpress[field] in managed:
                 continue
             line = f"REQUIRES operator-provisioned {access} {wordpress[field]}/**"
             # Matrix accepts at most 512 characters per boot attestation line.
@@ -459,6 +489,8 @@ def derive_runtime_capabilities(agent_tree):
     gatekeeper_secure_log = False
     sites = []
     quarantine = []
+    reads = []
+    watch_checks = []
     mcp_worker = False
     log_read_scopes = []
     log_read_files = []
@@ -541,6 +573,24 @@ def derive_runtime_capabilities(agent_tree):
                     "Forensic Detective diagnostic log",
                 )
         elif name == "tripwire_lite":
+            for watch in config.get("watch_paths") or ():
+                if isinstance(watch, str):
+                    watch = {"path": watch}
+                if not isinstance(watch, dict):
+                    continue
+                if type(watch.get("grant_read", False)) is not bool:
+                    raise ValueError("Tripwire grant_read must be a boolean")
+                if watch.get("grant_read"):
+                    reads.append(dict(uid=node.get("universal_id"), kind="watch", path=watch.get("path"),
+                                      recursive=watch.get("recursive", False), files=watch.get("watch_files", False)))
+                elif len(watch_checks) < 32:
+                    # Non-web and legacy paths stay with Tripwire's runtime diagnostics.
+                    try:
+                        path = validate_quarantine_root(watch.get("path"))
+                    except ValueError:
+                        continue
+                    if path not in watch_checks:
+                        watch_checks.append(path)
             roots = config.get("quarantine_roots", [])
             if not isinstance(roots, list):
                 raise ValueError("Tripwire quarantine_roots must be a list")
@@ -549,6 +599,11 @@ def derive_runtime_capabilities(agent_tree):
         elif name == "wordpress_plugin_guard":
             wordpress = _wordpress_capability(config)
             sites.append(wordpress)
+            if type(config.get("grant_read", False)) is not bool:
+                raise ValueError("WordPress grant_read must be a boolean")
+            if config.get("grant_read"):
+                reads.append(dict(uid=node.get("universal_id"), kind="plugin",
+                                  path=config.get("plugin_dir", wordpress["plugin_dir"]), recursive=True, files=True))
             enabled = config.get("quarantine_service", False)
             if type(enabled) is not bool:
                 raise ValueError("WordPress quarantine_service must be a boolean")
@@ -562,6 +617,8 @@ def derive_runtime_capabilities(agent_tree):
         "watchdog_services": services,
         "gatekeeper_secure_log": gatekeeper_secure_log,
         "wordpress": sites[0] if len(sites) == 1 else sites or None,
+        **({"watch_checks": watch_checks} if watch_checks else {}),
+        **({"guard_reads": _guard_reads(reads)} if reads else {}),
         **({"quarantine": _validate_quarantine(quarantine)} if quarantine else {}),
         "mcp_worker": mcp_worker,
         "log_read_scopes": log_read_scopes,
@@ -591,6 +648,14 @@ def validate_runtime_capabilities(capabilities):
         if not isinstance(wordpress, dict) or "plugin_dir" not in wordpress:
             raise ValueError("Invalid WordPress capability")
         sites.append(_wordpress_capability(wordpress))
+    watch_checks = data.get("watch_checks", [])
+    if not isinstance(watch_checks, list) or len(watch_checks) > 32:
+        raise ValueError("Invalid Tripwire preflight list")
+    for path in watch_checks:
+        validate_quarantine_root(path)
+    reads = _guard_reads(data.get("guard_reads", []))
+    if any(r["kind"] == "plugin" and not any(s["plugin_dir"] == r["path"] for s in sites) for r in reads):
+        raise ValueError("Plugin read grant outside the configured plugin directories")
     quarantine = _validate_quarantine(data.get("quarantine", []))
 
     log_read_scopes = []
@@ -612,6 +677,8 @@ def validate_runtime_capabilities(capabilities):
         "watchdog_services": services,
         "gatekeeper_secure_log": bool(data.get("gatekeeper_secure_log", False)),
         "wordpress": sites[0] if len(sites) == 1 else sites or None,
+        **({"watch_checks": watch_checks} if watch_checks else {}),
+        **({"guard_reads": reads} if reads else {}),
         **({"quarantine": quarantine} if quarantine else {}),
         "mcp_worker": bool(data.get("mcp_worker", False)),
         "log_read_scopes": log_read_scopes,
@@ -673,6 +740,26 @@ def _lifecycle_provision_lines():
     ]
 
 
+_GUARD_HELPER = "/matrix/scripts/matrix-guard-access"
+
+
+def _guard_command(action, reads):
+    plan = base64.b64encode(json.dumps(reads, separators=(",", ":")).encode()).decode("ascii")
+    return (f'/matrix/.venv/bin/python3 -I -B {_GUARD_HELPER} {action} '
+            f'"$SWARM_USER" "$UNIVERSE" {plan} </dev/null')
+
+
+def _guard_setup(reads):
+    return [
+        'guard_cleanup() { if [ -f "/etc/matrixswarm/guard-access/$SWARM_USER.json" ]; then '
+        f'{_guard_command("--apply", [])}; fi; }}',
+        ('if ' if reads else 'if [ -d /etc/matrixswarm/guard-access ] && ') +
+        f'{{ [ ! -f {_GUARD_HELPER} ] || [ -L {_GUARD_HELPER} ]; }}; then',
+        "  echo '[GUARD][ERROR] Update MatrixOS before managing guard access.' >&2; exit 69",
+        'fi',
+    ]
+
+
 _QUARANTINE_HELPER = "/matrix/.venv/bin/python3 -I /matrix/scripts/matrix-quarantine"
 _REVOKE_QUARANTINE = [
     'rm -f "/etc/sudoers.d/matrixswarm-$SWARM_USER-quarantine"',
@@ -693,7 +780,7 @@ def _provision_quarantine(grants):
     return [
         'SUDOERS_TMP=$(mktemp /etc/sudoers.d/.matrixswarm-quarantine.XXXXXX)',
         'trap \'rm -f "$SUDOERS_TMP" "/etc/sudoers.d/matrixswarm-$SWARM_USER-quarantine" '
-        '"/etc/matrixswarm/quarantine/$SWARM_USER.json"\' EXIT',
+        '"/etc/matrixswarm/quarantine/$SWARM_USER.json"; guard_cleanup\' EXIT',
         f'printf \'%s ALL=(root) NOPASSWD: {_QUARANTINE_HELPER} --request\\n\' "$SWARM_USER" > "$SUDOERS_TMP"',
         'chown root:root "$SUDOERS_TMP"',
         'chmod 0440 "$SUDOERS_TMP"',
@@ -810,6 +897,8 @@ def build_remote_matrixd_command(
         "done",
     ]
     request_preflight = list(lines)
+    reads = capabilities.get("guard_reads", [])
+    lines.extend(_guard_setup(reads))
 
     if action == "stop":
         lines.extend([
@@ -818,6 +907,7 @@ def build_remote_matrixd_command(
             # that predates service-account isolation as well as a current one.
             f"{common_env} {matrixd} kill --universe {q_universe}",
             *_REVOKE_QUARANTINE,
+            'guard_cleanup',
         ])
         return _root_shell("\n".join(lines))
 
@@ -835,6 +925,16 @@ def build_remote_matrixd_command(
     q_flags = " ".join(
         quote_remote_argument(flag, "MatrixD boot argument") for flag in flags
     )
+
+    lines.extend([
+            # Old recursive ACL grants cannot be safely revoked without knowing
+            # the ACL state that preceded them. Require explicit operator review.
+            "WP_ACL_MANIFEST=\"/etc/matrixswarm/capabilities/$SWARM_USER.wordpress-acl\"",
+            "if [ -e \"$WP_ACL_MANIFEST\" ] || [ -L \"$WP_ACL_MANIFEST\" ]; then",
+            "  printf '[PLUGIN-GUARD][ERROR] Review and reconcile legacy WordPress ACLs recorded in %s before deployment.\\n' \"$WP_ACL_MANIFEST\" >&2",
+            "  exit 77",
+            "fi",
+    ])
 
     lines.extend([
         # A service account's primary group is also its universe capability.
@@ -868,6 +968,7 @@ def build_remote_matrixd_command(
         "provision_isolated_account \"$SWARM_USER\"",
         "SWARM_GROUP=$SWARM_USER",
         *_lifecycle_provision_lines(),
+        *([_guard_command("--check", reads)] if reads else []),
         *(
             [f"{common_env} {matrixd} kill --universe {q_universe}"]
             if restart_requested
@@ -1040,15 +1141,23 @@ def build_remote_matrixd_command(
             "fi",
         ])
 
-    lines.extend([
-            # Old recursive ACL grants cannot be safely revoked without knowing
-            # the ACL state that preceded them. Require explicit operator review.
-            "WP_ACL_MANIFEST=\"/etc/matrixswarm/capabilities/$SWARM_USER.wordpress-acl\"",
-            "if [ -e \"$WP_ACL_MANIFEST\" ] || [ -L \"$WP_ACL_MANIFEST\" ]; then",
-            "  printf '[PLUGIN-GUARD][ERROR] Review and reconcile legacy WordPress ACLs recorded in %s before deployment.\\n' \"$WP_ACL_MANIFEST\" >&2",
-            "  exit 77",
-            "fi",
-    ])
+    # Apply only after shutdown. A failed boot must not leave new ACLs behind.
+    if reads:
+        lines.extend([_guard_command("--apply", reads), "trap 'guard_cleanup' EXIT"])
+    else:
+        lines.append('guard_cleanup')
+
+    if capabilities.get("watch_checks"):
+        paths = " ".join(shlex.quote(path) for path in capabilities["watch_checks"])
+        lines.extend([
+            f"for WATCH_DIR in {paths}; do",
+            '  if ! runuser -u "$SWARM_USER" -- test -r "$WATCH_DIR" || '
+            '! runuser -u "$SWARM_USER" -- test -x "$WATCH_DIR"; then',
+            '    echo "[TRIPWIRE][WARNING] $SWARM_USER cannot read or traverse $WATCH_DIR. '
+            'Check the directory and parent access or request monitoring access in Workspace." >&2',
+            "  fi",
+            "done",
+        ])
 
     for wordpress in _wordpress_sites(capabilities["wordpress"]):
         q_plugin_dir = quote_remote_argument(
@@ -1140,9 +1249,11 @@ def build_remote_matrixd_command(
         boot_command += f" {q_flags}"
 
     lines.append(boot_command)
-    if quarantine:
+    if quarantine or reads:
         lines.append("trap - EXIT")
     if request_id is not None:
+        if reads and not restart_requested:
+            require_inactive = True
         if not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32,64}", request_id):
             raise ValueError("Invalid Railgun request ID")
         encoded_command = base64.b64encode("\n".join(lines).encode()).decode("ascii")
@@ -1160,6 +1271,6 @@ def build_remote_matrixd_command(
             request_preflight[-1] += " --require-inactive"
         lines = request_preflight
     command = _root_shell("\n".join(lines))
-    if quarantine and len(command.encode()) > 120 * 1024:
-        raise ValueError("Railgun launch command too large. Reduce quarantine scopes.")
+    if (quarantine or reads or capabilities.get("watch_checks")) and len(command.encode()) > 120 * 1024:
+        raise ValueError("Railgun launch command too large. Reduce guard scopes.")
     return command

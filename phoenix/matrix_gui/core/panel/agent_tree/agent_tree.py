@@ -362,9 +362,6 @@ class PhoenixAgentTree(QWidget):
             act_hotswap = menu.addAction(f"🔥 Hotswap {uid}")
             act_hotswap.triggered.connect(lambda: self.parent._launch_hotswap_agent_modal(uid))
 
-            act_inject = menu.addAction(f"🧬 Inject under {uid}")
-            act_inject.triggered.connect(lambda: self.parent._launch_inject_agent_modal(uid))
-
             menu.exec(self.tree.viewport().mapToGlobal(pos))
         except Exception as e:
             emit_gui_exception_log("PhoenixAgentTree._on_context_menu", e)

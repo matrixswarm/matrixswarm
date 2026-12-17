@@ -1,6 +1,7 @@
 """Preparation cancellation must neither persist nor start a remote launch."""
 import os
 import sys
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -47,6 +48,12 @@ class CancellationTests(unittest.TestCase):
                 vault = Mock()
                 vault.data = {"deployments": {"existing": {"label": "keep"}}}
                 vault.patch.return_value = phase != "save-rejected"
+                # Exercise the actual locked transform, mocking only the final write.
+                vault._lock = threading.RLock()
+                vault._closed = False
+                vault._workspace_active = None
+                vault._workspace_queue = []
+                vault.transform_section.side_effect = lambda key, fn: module.VaultCoreSingleton.transform_section(vault, key, fn)
                 vault.get_store.return_value.get_namespace.return_value = {}
                 opts = {"clown_car": phase == "sources", "universe": "test", "linux_user": "matrix-test", "railgun_target": {"serial": "synthetic"}}
                 with patch.object(module.VaultCoreSingleton, "get", return_value=vault), patch.object(module.QInputDialog, "getText", return_value=("test", phase != "label")), patch.object(module, "DeployOptionsDialog") as options, patch.object(module, "AgentRootValidator") as sources, patch.object(module, "EncryptionStagingDialog") as preview, patch.object(module, "generate_swarm_encrypted_directive", return_value=({}, b"synthetic", "hash")), patch.object(module, "derive_runtime_capabilities", return_value={}), patch.object(module.RailgunDialog, "launch") as launch, patch.object(module.QMessageBox, "information"), patch.object(module.QMessageBox, "critical"), patch("builtins.print"):

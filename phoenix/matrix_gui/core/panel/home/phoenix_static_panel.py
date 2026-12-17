@@ -119,6 +119,8 @@ class PhoenixStaticPanel(QWidget):
                 if not isinstance(meta, dict):
                     continue
                 label = meta.get("label", dep_id)
+                if meta.get("railgun_pending"):
+                    label = f"{label} · Boot unconfirmed"
                 dep_item = QTreeWidgetItem([f"📦 {label}"])
                 dep_item.setData(0, Qt.ItemDataRole.UserRole, {"dep_id": dep_id, "meta": meta})
                 self.deployment_tree.addTopLevelItem(dep_item)

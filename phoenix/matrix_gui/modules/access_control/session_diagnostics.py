@@ -20,6 +20,7 @@ import uuid
 from PyQt6.QtCore import QObject, Qt, pyqtSignal
 from phoenix_terminal.swarm_inspection import DiagnosticReadError
 from .models import AccessDenied
+from .session_alerts import SessionAlerts
 
 
 _DIAGNOSTIC_ERRORS = {
@@ -140,11 +141,14 @@ class SessionDiagnostics(QObject):
     tree_incoming = pyqtSignal(object)
     delivery_incoming = pyqtSignal(object)
 
-    def __init__(self, target, session_id, lease, parent):
+    def __init__(self, target, session_id, lease, parent, *, alert_lease=None):
         super().__init__(parent)
         self.target, self.session_id, self.open_lease = target, session_id, lease
         self.connection_id = lease.connection_id
         self.runtime_id, self.generation = "", 0
+        self.alert_lease = alert_lease
+        self.alert_feed = (SessionAlerts(target.deployment["id"], target.ingress_uid)
+                           if alert_lease is not None else None)
         self.closed, self.ctx = False, None
         self.connected = threading.Event()
         self.pending, self.tree = {}, []
@@ -174,6 +178,8 @@ class SessionDiagnostics(QObject):
         self.outbound.set_outbound_connector(channels[self.target.egress_uid])
         self.ctx.bus.on("inbound.verified.ai_diagnostic.update", self._incoming)
         self.ctx.bus.on("inbound.verified.agent_tree_master.update", self._tree_incoming)
+        if self.alert_feed is not None:
+            self.ctx.bus.on("inbound.verified.swarm_feed.alert", self._alert_incoming)
         self.ctx.bus.on("channel.status", self._channel_status)
         self.ctx.bus.on("channel.failure", self._channel_failure)
         self.ctx.bus.on("channel.delivery", self._delivery)
@@ -188,7 +194,31 @@ class SessionDiagnostics(QObject):
             if status == "connected" and not self.closed:
                 self.connected.set()
             else:
-                self.connected.clear()
+                with self._lock:
+                    self.connected.clear()
+                    if self.alert_feed is not None and self.connection_readiness:
+                        # A reconnect must start a new stream. Never present a
+                        # silent gap or allow a pending read across reconnects.
+                        self.invalidate()
+
+    def _alert_incoming(self, payload, session_id, channel, **_):
+        if (session_id != self.session_id or channel != self.target.ingress_uid
+                or not isinstance(payload, dict) or self.alert_lease is None
+                or not self.alert_lease() or not self.open_lease()):
+            return
+        with self._lock:
+            if (not self.closed and self.alert_feed is not None and self.connected.is_set()
+                    and self.runtime_id and (self.connection_readiness or {}).get("state") == "ready"):
+                since = int(datetime.fromisoformat(self.connection_readiness["observed_at"]).timestamp())
+                self.alert_feed.receive(payload, self.runtime_id, since)
+
+    def alert_page(self, binding, after, limit, stream_id):
+        if self.alert_lease is None or not self.alert_lease() or not self.open_lease():
+            raise AccessDenied("Live alert approval ended")
+        with self._lock:
+            if not self.current(binding) or not self.connected.is_set() or self.alert_feed is None:
+                raise AccessDenied("Live alert session ended")
+            return self.alert_feed.page(after, limit, stream_id)
 
     def _channel_failure(self, session_id, channel, error_code, **_):
         if (not self.closed and session_id == self.session_id and channel == self.target.ingress_uid
@@ -449,6 +479,7 @@ class SessionDiagnostics(QObject):
             self.generation += 1
             self.closed = True
             self.connected.clear()
+            self.alert_feed = None
             self.tree.clear()
             for ticket in tuple(self.pending.values()):
                 self.cancel(ticket)
@@ -571,8 +602,10 @@ class LiveSessionOperations:
                     time.sleep(min(0.1, max(0, pause_until - time.monotonic())))
             else:
                 if connect:
+                    self._check(session, lease, operation)
                     with session._lock:
-                        self._check(session, lease, operation)
+                        if session.closed or not session.connected.is_set():
+                            raise AccessDenied("Live session ended while connecting")
                         session.connection_readiness = {"state": "ready", "attempts": attempt,
                             "max_attempts": limit, "timeout_seconds": CONNECT_DEADLINE,
                             "ingress": "wss_connected", "egress": "https_accepted",
@@ -583,13 +616,32 @@ class LiveSessionOperations:
     def bind(self, deployment_id, lease, *, connect=False):
         return self._read(deployment_id, "bind", lease, connect=connect)[1]
 
-    def _diagnostic(self, deployment_id, operation, lease, agent_id=None):
-        from phoenix_terminal.swarm_inspection import inventory_page, inspection_page, log_page
+    def _ready_session(self, deployment_id, lease):
         session = self.runtime.dispatcher.call("diagnostic.session", {
             "deployment_id": deployment_id, "lease": lease})["session"]
         if (self.runtime.connect_in_progress(lease.connection_id, deployment_id)
                 or (session.readiness() or {}).get("state") != "ready"):
             raise DiagnosticReadError("Wait for a permitted Phoenix Connect to return verified transport readiness before inspecting; no SSH fallback was used.")
+        return session
+
+    def alerts(self, deployment_id, lease, after=0, limit=100, stream_id=None):
+        session = self._ready_session(deployment_id, lease)
+        if (session.alert_lease is None or not session.alert_lease() or not lease()
+                or session.target.deployment["id"] != deployment_id
+                or session.connection_id != lease.connection_id or not session.connected.is_set()):
+            raise AccessDenied("Current session is not approved for alert reads")
+        binding = session.binding()
+        if self.bind(deployment_id, lease) is not session:
+            raise AccessDenied("Alert session changed during read")
+        result = session.alert_page(binding, after, limit, stream_id)
+        if not lease() or not session.current(binding):
+            raise AccessDenied("Alert approval or session ended during read")
+        result["session_binding"] = binding
+        return result
+
+    def _diagnostic(self, deployment_id, operation, lease, agent_id=None):
+        from phoenix_terminal.swarm_inspection import inventory_page, inspection_page, log_page
+        self._ready_session(deployment_id, lease)
         self.bind(deployment_id, lease)  # A fresh signed boot observation per read.
         document, session = self._read(deployment_id, operation, lease, agent_id)
         binding = session.binding()

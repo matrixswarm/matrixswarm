@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phoenix"))
 from PyQt6.QtWidgets import QApplication
-from matrix_gui.modules.railgun.deployment_cleanup import prepare_cleanup
+from matrix_gui.modules.railgun.deployment_cleanup import prepare_cleanup, track_attempt
 from matrix_gui.modules.directive.deploy_options_dialog import DeployOptionsDialog
 from matrix_gui.modules.vault.services.vault_core_singleton import VaultCoreSingleton
 from matrix_gui.swarm_workspace.cls_lib.deployment.dialog.railgun import RailgunDialog, RailgunWorker
@@ -119,6 +119,34 @@ class CleanupTests(unittest.TestCase):
                 dialog.finish(code)
                 dialog.finish(code)
                 self.assertEqual(cleanup.call_count, int(code == 0 and fresh and not cancelled))
+
+    def test_initial_attempt_only_promotes_on_receipt_or_removes_before_dispatch(self):
+        outcomes = (
+            ("pre-dispatch failure", False, False, True, None),
+            ("connection lost after dispatch", True, False, True, True),
+            ("connection lost after receipt", True, True, True, None),
+            ("zero exit without receipt", True, False, False, True),
+            ("zero exit with receipt", True, True, False, None),
+        )
+        for name, dispatched, receipt, failed, pending in outcomes:
+            with self.subTest(name=name):
+                records = self.vault.data["deployments"]
+                records["new"] = {**records["old"], "railgun_pending": True}
+                resolve = track_attempt(self.vault, "new", records["new"])
+                with patch.object(RailgunWorker, "start"):
+                    dialog = RailgunDialog(None, {}, {}, "synthetic", {"record_outcome": resolve})
+                self.addCleanup(dialog.deleteLater)
+                dialog.worker._remote_started = dispatched
+                dialog.worker.fresh_success = receipt
+                with patch.object(VaultCoreSingleton, "get", return_value=self.vault):
+                    if failed:
+                        dialog.fail("SSH error")
+                    else:
+                        dialog.finish(0)
+                records = self.vault.data["deployments"]
+                self.assertEqual("new" in records, dispatched)
+                self.assertEqual(records.get("new", {}).get("railgun_pending"), pending)
+                self.assertIn("old", records)
 
     def test_receipt_requires_exact_request_and_supports_split_chunks(self):
         worker = RailgunWorker({}, {}, "synthetic", {"railgun_request_id": "a" * 32})

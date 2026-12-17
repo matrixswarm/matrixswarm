@@ -341,12 +341,7 @@ class ControlBar(QWidget):
                 lambda: self._run_for_selected_agent(self.session_window._launch_hotswap_agent_modal),
                 "Swap the selected agent without leaving the session.",
             )
-            self.inject_btn = self._make_button(
-                "↳", "Inject",
-                lambda: self._run_for_selected_agent(self.session_window._launch_inject_agent_modal),
-                "Inject a directive into the selected agent.",
-            )
-            self.default_buttons = [self.restart_btn, self.replace_btn, self.hotswap_btn, self.inject_btn]
+            self.default_buttons = [self.restart_btn, self.replace_btn, self.hotswap_btn]
             for button in self.default_buttons:
                 self.top_row.addWidget(button)
 

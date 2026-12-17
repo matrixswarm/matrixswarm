@@ -1,0 +1,20 @@
+{
+    "name": "alert_recorder",
+    "description": "Logs each hive.alert message and its verified sender in one agent log. Does not forward alerts or take action.",
+    "keywords": ["alerts", "history", "logs", "hive.alert"],
+    "groups": ["monitoring"],
+    "universal_id": "alert-recorder",
+    "constraints": [{"packet_signing": {"in": true, "out": true}}],
+    "config": {
+        "ui": {"agent_tree": {"emoji": "📓"}},
+        "service-manager": [{
+            "role": [
+                "hive.alert@cmd_send_alert_msg",
+                "hive.recorder.spawn@cmd_send_alert_msg"
+            ],
+            "scope": ["parent", "any"],
+            "auth": {"sig": true},
+            "exclusive": false
+        }]
+    }
+}

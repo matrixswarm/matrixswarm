@@ -32,7 +32,6 @@ import stat
 
 # Assuming self.matrix_priv is currently a string with PEM content:
 from core.python_core.boot_agent import BootAgent
-from core.python_core.tree_parser import TreeParser
 from Crypto.Signature import pkcs1_15
 from Crypto.Hash import SHA256
 from core.python_core.class_lib.packet_delivery.utility.encryption.utility.identity import IdentityObject
@@ -40,8 +39,7 @@ from core.python_core.class_lib.packet_delivery.utility.security.unwrap_secure_p
 from core.python_core.mixin.reap_status_handler import ReapStatusHandlerMixin
 from core.python_core.utils.crypto_utils import encrypt_with_ephemeral_aes,  sign_data, pem_fix
 from core.python_core.class_lib.directive.boot_directive_info import BootDirectiveInfo
-from core.python_core.class_lib.time_utils.heartbeat_checker import check_heartbeats
-from core.python_core.utils.analyze_spawn_records import analyze_spawn_records
+from core.python_core import agent_health
 from core.python_core.utils.swarm_sleep import interruptible_sleep
 from core.python_core.safe_paths import runtime_directory, child_directory, open_beneath
 from core.python_core.swarm_processes import get_all_swarm_agent_info
@@ -973,9 +971,8 @@ class Agent(BootAgent, ReapStatusHandlerMixin):
             self.log(f"[REPLACE] Could not find parent of '{old_id}'.")
             return False
 
-        # Don't inject under parent, if marked for deletion or is deleted
         if parent.get("lifecycle_status", {}).get("locked"):
-            self.log(f"Parent {parent} is deleted. Cannot inject new nodes.")
+            self.log(f"[REPLACE] Parent of {old_id} is locked. Replacement blocked.")
             return False
 
         # Validate universal_id override
@@ -1139,313 +1136,23 @@ class Agent(BootAgent, ReapStatusHandlerMixin):
                               payload={"target_agent_name": content.get("target_agent_name"), "status": "error",
                                        "message": message, "session_id": session_id, "token": token})
 
-    def _cmd_inject_agents(self, content, packet, identity:IdentityObject = None):
-        """Handler for dynamically injecting a new agent or subtree into the swarm.
-
-        This command receives a request to add a new agent under a specified
-        parent. It validates the request, updates the master agent tree in
-        memory, saves the new tree to disk, and then delegates the updated
-        tree slice to the parent agent. The parent's `spawn_manager` thread
-        then automatically launches the new child agent.
-
-        Args:
-            content (dict): The command payload containing 'target_universal_id'
-                (the parent) and 'subtree' (the new agent node to inject).
-            packet (dict): The raw packet data.
-            identity (IdentityObject): The verified identity of the command sender.
-        """
-        try:
-            confirm_response = bool(content.get("confirm_response", 0))
-            handler_role = content.get("handler_role",None) #handler role
-            handler = content.get("handler",None) #local command to execute
-            response_handler = content.get("response_handler", None)  #sent back to gui, so it knows what handler to call
-            response_id = content.get("response_id", 0)
-
-            ret = self._handle_inject_agents(content, packet)
-
-            if confirm_response and handler_role and handler and response_handler:
-
-                alert_nodes = self.get_nodes_by_role(handler_role)
-                if not alert_nodes:
-                    self.log(f"[RPC][RESULT] No agent found with role: {handler_role}")
-                    return
-
-                pk1 = self.get_delivery_packet("standard.command.packet")
-                pk1.set_data({"handler": handler})
-
-                payload_summary = []
-
-                #PAYLOAD SUMMARY
-                try:
-
-                    tp = self.get_agent_tree_master()
-                    if isinstance(tp, TreeParser):
-                        for uid in ret.get("injected", []):
-                            node = tp.get_node(uid)
-                            if not node:
-                                continue
-                            payload_summary.append({
-                                "universal_id": uid,
-                                "parent": content.get("target_universal_id"),
-                                "roles": node.get("config", {}).get("role", []),
-                                "delegated": node.get("delegated", [])
-                            })
-
-                except Exception as e:
-                    self.log(error=e)
-
-                pk2 = self.get_delivery_packet("standard.rpc.handler.general.packet")
-                pk2.set_data({
-                    "handler": response_handler,
-                    "origin": self.command_line_args.get("universal_id", "matrix"),
-                    "content": {
-                        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-                        "response_id": response_id,
-                        "status": ret.get("status", "error"),
-                        "error_code": ret.get("error_code", 99),
-                        "message": ret.get("message", "Injection result."),
-                        "details": {
-                            "injected": ret.get("injected", []),
-                            "rejected": ret.get("rejected", []),
-                            "duplicates": ret.get("duplicates", []),
-                            "errors": ret.get("errors", [])
-                        },
-                        "payload": payload_summary
-                    }
-                })
-
-                pk1.set_packet(pk2, "content")
-
-                for ep in alert_nodes:
-                    self.pass_packet(pk1, ep.get_universal_id())
-
-        except Exception as e:
-            self.log(error=e, block="main_try")
-
-    @reap_mutation
-    def _handle_inject_agents(self, content, packet):
-
-        parent = content.get("target_universal_id")
-        subtree = content.get("subtree")
-        # error_codes
-        # 0 success agent spawned
-        # 1 TreeParse not returned from load_directive
-        # 2 agent already exists
-        # 3 couldn't load agent_tree_master
-        # 4 parent doesn't exist
-        # 5 tried to inject a matrix
-        # 6 crashed while saving node into tree
-        # 7 rejected malformed node
-        ret = {
-            "error_code": 0,
-            "status": "pending",
-            "message": "",
-            "injected": [],
-            "rejected": [],
-            "errors": []
-        }
-
-        # Parse base agent identity
-        if "subtree" in content:
-            universal_id = content["subtree"].get("universal_id")
-            agent_name = content["subtree"].get("name", "").lower()
-        else:
-            universal_id = content.get("universal_id")
-            agent_name = content.get("name", "").lower()
-
-        # Load tree directive
-        tp = self.get_agent_tree_master()
-        if not tp:
-            ret["error_code"] = 1
-            ret["status"] = "error"
-            ret["message"] = "[INJECT][ERROR] Failed to load tree directive."
-            self.log(ret["message"])
-            return ret
-
-        # Check for parent node existence
-        if not tp.has_node(parent):
-            ret["error_code"] = 2
-            ret["status"] = "error"
-            ret["message"] = f"[INJECT][ERROR] Parent '{parent}' not found in parsed tree."
-            self.log(ret["message"])
-            return ret
-
-        # Don't inject under parent, if marked for deletion or is deleted
-        parent_node = tp.get_node(parent)
-        if parent_node and parent_node.get("lifecycle_status", {}).get("locked"):
-            self.log(f"[INJECT][BLOCKED] Parent {parent} is deleted. Cannot inject new nodes.")
-            ret["status"] = "error"
-            ret["message"] = f"Parent {parent} is deleted. Injection blocked."
-            ret["error_code"] = 8
-            return ret
-
-        # Lifecycle state belongs exclusively to Matrix, never to an injected payload.
-        def contains_lifecycle_state(tree):
-            if not isinstance(tree, dict):
-                return False
-            if "lifecycle_status" in tree:
-                return True
-            return any(contains_lifecycle_state(child) for child in tree.get("children", []))
-
-        if subtree and contains_lifecycle_state(subtree):
-            ret.update(status="error", error_code=7,
-                       message="Injected agents cannot specify lifecycle status.")
-            return ret
-
-        # Scan subtree for any node with matrix identity
-        def contains_matrix_node(tree):
-            if not isinstance(tree, dict):
-                return False
-            name = tree.get("name", "").lower()
-            uid = tree.get("universal_id", "").lower()
-            if name == "matrix" or uid == self.get_matrix_universal_id().lower():
-                return True
-            for child in tree.get("children", []):
-                if contains_matrix_node(child):
-                    return True
-            return False
-
-        if subtree:
-            if contains_matrix_node(subtree):
-                self.log("[INJECT][BLOCKED] Subtree injection attempt includes forbidden Matrix agent.")
-                ret['error_code'] = 4
-                return ret
-        else:
-            if (
-                agent_name == "matrix"
-                or universal_id == self.get_matrix_universal_id()
-            ):
-                self.log("[INJECT][BLOCKED] Direct Matrix injection attempt denied.")
-                ret['error_code'] = 4
-                return ret
-
-        try:
-            success = False
-
-            #SUBTREE_INJECTION
-            if subtree:
-
-                try:
-
-                    injected_ids=[]
-                    if tp.has_node(universal_id):
-                        ret["duplicates"] = [universal_id]
-                        ret["status"] = "duplicate"
-                        ret["message"] = f"Agent '{universal_id}' already exists."
-                    else:
-
-                        injected_ids = tp.insert_node(subtree, parent_universal_id=parent, matrix_priv_obj=self.matrix_priv_obj)
-
-                        ret["injected"] = tp.get_added_nodes()
-                        ret["rejected"] = tp.get_rejected_nodes()
-                        ret["duplicates"] = tp.get_duplicates()
-                        self.log(f"[DEBUG] Injected IDs: {ret['injected']}")
-                        self.log(f"[DEBUG] rejected IDs: {ret['rejected']}")
-                        self.log(f"[DEBUG] duplicates IDs: {ret['duplicates']}")
-
-                    push_live_config_on_duplicate = content.get("push_live_config", False)
-                    #this will deliver a partial_config update, if a duplicate is found it will be flagged partial_config
-                    if (
-                        push_live_config_on_duplicate and
-                        bool(len(ret["duplicates"]))
-                        ):
-
-                        # Check if agent exists
-                        self.log('Entering the Thunderdome.')
-                        if push_live_config_on_duplicate and bool(len(ret["duplicates"])):
-                            existing_node = tp.get_node(universal_id)
-                            config = subtree.get("config", {})
-                            if existing_node and bool(config):
-                                # THIS is the important push
-                                self._cmd_update_agent({
-                                    "target_universal_id": universal_id,
-                                    "config": config,
-                                    "push_live_config": True
-                                }, packet)
-                                self.commit_reap_mutation()
-                            ret["status"] = "success"
-                            ret["message"] = f"Agent already existed — config partially updated for {universal_id}"
-                            return ret
-
-                    success = bool(len(injected_ids))
-                    if not success:
-                        self.log(f"[INJECT][ERROR] Insert failed. Rejected nodes: {tp.get_rejected_nodes()}")
-                        msg = f"[INJECT][ERROR] Insert failed. Rejected nodes: {tp.get_rejected_nodes()}"
-                        ret["message"] = msg
-                        ret['error_code'] = 5
-                        self.log(msg)
-
-                except Exception as e:
-                    self.log(error=e, block="subtree_injection")
-                    ret['error_code'] = 6
-                    msg = ret.get("message", "")
-                    ret['message'] = f"{msg} | {type(e).__name__}: {str(e)}"
-
-                if success:
-                    # NEW: Save payloads for each node in the subtree
-                    for node in TreeParser.flatten_tree(subtree):
-                        src = node.get("source_payload")
-                        name = node.get("name")
-
-
-            else:
-
-                delegated = content.get("delegated", [])
-                filesystem = content.get("filesystem", {})
-                config = content.get("config", {})
-                src = content.get("source_payload")
-
-                new_node = {
-                    "name": agent_name,
-                    "universal_id": universal_id,
-                    "delegated": delegated,
-                    "filesystem": filesystem,
-                    "config": config,
-                    "children": [],
-                    "confirmed": time.time()
-                }
-
-                injected_ids = tp.insert_node(new_node, parent_universal_id=parent, matrix_priv_obj=self.matrix_priv_obj)
-                success = bool(len(injected_ids))
-                if not success:
-                    self.log(f"[INJECT][ERROR] Insert failed. Rejected node {universal_id}")
-                    ret['error_code'] = 5
-                    ret["message"] = f"[INJECT][ERROR] Insert failed. Rejected node: {universal_id}"
-                else:
-                    self.log(f"[INJECT] ✅ Injected agent '{universal_id}' under '{parent}'.")
-                    success=True
-
-            if success:
-
-                if not self.save_agent_tree_master():
-                    raise RuntimeError("Injected agent state could not be saved")
-                self.commit_reap_mutation()
-
-                # --- REMEDY ---
-                # After saving, the tree has new nodes with vaults.
-                # We must force the tree parser to re-index its internal
-                # dictionary so it can find the new agents.
-                tp.reparse()
-                # --- END REMEDY ---
-
-                #delegate to parent agent
-                self.defer_reap_side_effect(lambda: self.delegate_tree_to_agent(parent, self.tree_path_dict))
-
-                for agent_id in tp.get_first_level_child_ids(parent):
-                    self.defer_reap_side_effect(lambda agent_id=agent_id: self.delegate_tree_to_agent(agent_id, self.tree_path_dict))
-
-                ret["status"] = "success"
-                ret.setdefault("message", "Agent(s) injected successfully.")
-
-            else:
-
-                ret["status"] = "error"
-                ret.setdefault("message", "Injection failed or partial success.")
-
-        except Exception as e:
-            self.log(error=e, block="main_try")
-
-        return ret
+    def _cmd_inject_agents(self, content, packet, identity=None):
+        """Reject legacy Phoenix requests without reading or modifying the tree."""
+        message = "Live agent injection was retired. Add agents in the Workspace and redeploy with Railgun."
+        self.log(f"[INJECT][RETIRED] {message}")
+        if not isinstance(content, dict):
+            return
+        session_id, token = content.get("session_id"), content.get("token")
+        if session_id and token:
+            self.crypto_reply(
+                response_handler="inject_dialog.result", session_id=session_id, token=token,
+                payload={
+                    "target_universal_id": content.get("target_universal_id"),
+                    "result": {"success": False, "error": message},
+                    "status": "error", "message": message,
+                    "session_id": session_id, "token": token,
+                },
+            )
 
     @reap_mutation
     def _cmd_restart_subtree(self, content, packet, identity: IdentityObject = None):
@@ -1746,12 +1453,8 @@ class Agent(BootAgent, ReapStatusHandlerMixin):
     def save_agent_tree_master(self, push_tree_home=False):
         """Signs and saves the current state of the in-memory agent tree to disk.
 
-        This method is called whenever the swarm's structure is modified (e.g.,
-        after injecting or deleting an agent). It takes the in-memory tree,
-        adds any agent identity -- signs with the Matrix private key, generates rsa key pairs, private keys, to any added agents, and then
-        securely saves the entire structure back to `agent_tree_master.json`.
-        This persists the change and ensures the file on disk is always the
-        single source of truth.
+        Saves the current boot's tree to agent_tree_master.json after changes
+        such as deleting an agent. The Workspace deployment is independent.
 
         Returns:
             bool: True if the save was successful, False otherwise.
@@ -1857,133 +1560,27 @@ class Agent(BootAgent, ReapStatusHandlerMixin):
         return value
 
     def _perform_agent_consciousness_scan(self, time_delta_timeout=0, flip_threshold=3, flip_window=60):
-        if time.time() - self._last_consciousness_scan <= 20:
-            return
-        return self._perform_guarded_consciousness_scan(time_delta_timeout, flip_threshold, flip_window)
+        if time.time() - self._last_consciousness_scan > 20:
+            self._perform_guarded_consciousness_scan(time_delta_timeout, flip_threshold, flip_window)
 
     @reap_mutation
     def _perform_guarded_consciousness_scan(self, time_delta_timeout=0, flip_threshold=3, flip_window=60):
-        """
-        Evaluates each agent's heartbeat (from poke files) and spawn history (flip-tripping).
-        Stores results inside node["agent_status"]. Broadcasts updated tree to relays if live.
-        """
-        try:
-            if (time.time() - self._last_consciousness_scan) > 20:
-                self._last_consciousness_scan = time.time()
-                now = time.time()
-
-                def recurse(node: dict):
-                    if not isinstance(node, dict):
-                        return
-
-                    uid = node.get("universal_id")
-                    if not uid:
-                        return
-
-                    result  = check_heartbeats(self.path_resolution["comm_path"], uid, time_delta_timeout)
-                    thread_status = {}
-                    if result["meta"]["error_success"]:
-                        thread_status = {"error": f"❌ {result['meta']['error']}"}
-                    else:
-                        for t, info in result["threads"].items():
-                            delta = round(info["delta"], 1)
-                            thread_status[t] = {
-                                "status": info["status"],
-                                "last_seen": info["last_seen"],
-                                "delta": delta,
-                                "timeout": info["timeout"],
-                                "sleep_for": info.get("sleep_for", "-"),
-                                "wake_due": info.get("wake_due", "-"),
-                            }
-
-                    #Spawn analysis
-                    spawn_data = analyze_spawn_records(
-                        self.path_resolution["comm_path"],
-                        uid,
-                        flip_threshold=flip_threshold,
-                        flip_window=flip_window,
-                    )
-                    spawn_report = {
-                        "count": spawn_data["count"],
-                        "latest_timestamp": spawn_data["latest_timestamp"],
-                        "flip_tripping": spawn_data["flip_tripping"]
-                    }
-
-                    # Load raw spawn records for GUI
-                    spawn_dir = os.path.join(self.path_resolution["comm_path"], uid, "spawn")
-                    spawn_records = []
-                    try:
-                        for f in sorted(Path(spawn_dir).glob("*.spawn"), reverse=True)[:5]:  # last 5
-                            with open(f, encoding="utf-8") as fh:
-                                info = json.load(fh)
-                                fh.close()
-                                spawn_records.append({
-                                    "timestamp": info.get("timestamp"),
-                                    "note": info.get("uuid", "")
-                                })
-                    except Exception:
-                        pass
-
-                    if spawn_report["flip_tripping"]:
-                        spawn_report["note"] = "flip-tripping detected"
-
-                    node["agent_status"] = {
-                        "checked_at": now,
-                        "threads": thread_status,
-                        "spawn": spawn_report
-                    }
-
-                    summary = {
-                        "thread_count": result["meta"].get("thread_count", 0),
-                        "latest_delta": round(result["meta"].get("latest_delta", 0), 1),
-                        "last_seen_any": result["meta"].get("last_seen_any"),
-                        "error": result["meta"].get("error"),
-                        "error_success": result["meta"].get("error_success"),
-                    }
-
-                    node.setdefault("meta", {})
-
-                    node["meta"].update({
-                        "threads": [
-                            {
-                                "thread": t,
-                                "status": info.get("status", "-"),
-                                "delta": round(info.get("delta", 0), 1),
-                                "timeout": info.get("timeout", "-"),
-                                "sleep_for": info.get("sleep_for", "-"),
-                                "wake_due": info.get("wake_due", "-"),
-                            }
-                            for t, info in result["threads"].items()
-                        ],
-                        "summary": summary,
-                        "spawn": spawn_report.get("count", 0),
-                        "flipping": spawn_report.get("flip_tripping", False),
-                        "name": node["name"],
-                        "universal_id": uid
-                    })
-
-                    node["meta"]["spawn_info"] = spawn_records
-
-                    for child in node.get("children", []):
-                        recurse(child)
-
-                recurse(self._agent_tree_master.root)
-
-                # Push tree if relays are alive
-                alert_role = self.tree_node.get("rpc_router_role", "hive.rpc")
-                live_relays = [
-                    ep for ep in self.get_nodes_by_role(alert_role)
-                    if self.has_fresh_broadcast_flag(ep.get_universal_id())
-                ]
-
-                if not self.save_agent_tree_master(push_tree_home=bool(live_relays)):
-                    raise RuntimeError("Agent status could not be saved")
-                self.commit_reap_mutation()
-                if not live_relays and self.debug.is_enabled():
-                    self.log("[TREE] Skipped broadcast (no fresh relays)")
-
-        except Exception as e:
-            self.log(error=e, block="main_try")
+        now = time.time()
+        if now - self._last_consciousness_scan <= 20:
+            return
+        self._last_consciousness_scan = now
+        changes = agent_health.refresh(
+            self._agent_tree_master, self.path_resolution["comm_path"], self._child_comm_zone, now,
+            timeout=time_delta_timeout, threshold=flip_threshold, window=flip_window,
+        )
+        role = self.tree_node.get("rpc_router_role", "hive.rpc")
+        live = any(self.has_fresh_broadcast_flag(ep.get_universal_id())
+                   for ep in self.get_nodes_by_role(role))
+        if not self.save_agent_tree_master(push_tree_home=live):
+            raise RuntimeError("Agent status could not be saved")
+        self.commit_reap_mutation()
+        if changes:
+            self.defer_reap_side_effect(lambda: agent_health.record_changes(self, changes))
 
     def has_fresh_broadcast_flag(self, universal_id: str, threshold: int = 30) -> list[str]:
         """

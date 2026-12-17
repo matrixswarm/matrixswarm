@@ -31,6 +31,8 @@
         },
         "plugin_dir": "/var/www/html/wordpress/wp-content/plugins",
         "snapshot_root": "",
+        "use_agent_snapshots": false,
+        "grant_read": false,
         "quarantine_service": false,
         "enforce": false,
         "interval": 15,

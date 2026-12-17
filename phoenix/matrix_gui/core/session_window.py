@@ -28,7 +28,6 @@ from matrix_gui.config.boot.globals import get_sessions
 from matrix_gui.core.panel.restart_agent_panel import RestartAgentPanel
 from matrix_gui.core.panel.replace_agent_panel import ReplaceAgentPanel
 from matrix_gui.core.panel.hotswap_agent_panel import HotswapAgentPanel
-from matrix_gui.core.panel.inject_agent_panel import InjectAgentPanel
 from matrix_gui.core.panel.multiplexer_panel import MultiplexerPanel
 from matrix_gui.core.panel.universe_teardown_dialog import UniverseTeardownDialog
 from matrix_gui.core.panel.control_bar import ControlBar
@@ -228,7 +227,6 @@ class SessionWindow(QMainWindow):
             self._restart_agent_panel=None
             self._replace_panel=None
             self._hotswap_panel=None
-            self._inject_panel = None
             self._delete_agent_panel=None
 
             self.resize(1000, 700)
@@ -1270,30 +1268,6 @@ class SessionWindow(QMainWindow):
 
         except Exception as e:
             emit_gui_exception_log("SessionWindow._launch_hotswap_agent_modal", e)
-
-    def _launch_inject_agent_modal(self, uid: str = None):
-        """
-        Launches the inject agent modal.
-
-        @param str|None uid: The universal ID of the agent.
-        @private
-        """
-        try:
-
-            if not isinstance(self._inject_panel, InjectAgentPanel):
-
-                self._inject_panel = InjectAgentPanel(
-                    session_id=self.session_id,
-                    bus=self.bus,
-                    conn=self.conn,
-                    deployment=self.deployment,
-                    parent=self
-                )
-
-            self._inject_panel.launch(uid)
-
-        except Exception as e:
-            emit_gui_exception_log("SessionWindow._launch_inject_agent_modal", e)
 
     def _launch_matrix_reboot(self):
         """

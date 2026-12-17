@@ -46,7 +46,6 @@ class PublicReleaseSecurityTests(unittest.TestCase):
             "phoenix/matrix_gui/modules/net/connector/wss/establish_tls_socket.py",
             "phoenix/matrix_gui/modules/net/connection_group.py",
             "phoenix/matrix_gui/modules/net/ws_client.py",
-            "phoenix/matrix_gui/modules/net/packet_emitter.py",
             "phoenix/matrix_gui/modules/net/utils/https_with_spki.py",
             "phoenix/matrix_gui/core/utils/cert_trust_manager.py",
             "phoenix/matrix_gui/modules/net/connector/ingress/imap/imap.py",

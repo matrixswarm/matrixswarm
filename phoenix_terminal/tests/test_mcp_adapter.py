@@ -152,6 +152,11 @@ class McpAdapterTests(unittest.TestCase):
                     tools = {tool.name: tool for tool in listed.tools}
                     self.assertEqual(set(TERMINAL_TOOL_NAMES), set(tools))
                     self.assertTrue(tools["phoenix_terminal_status"].annotations.read_only_hint)
+                    from phoenix_terminal.alert_access import RECOVERY_RULE
+                    for suffix in ("alerts", "logs", "inspect"):
+                        tool = tools["phoenix_terminal_" + suffix]
+                        self.assertTrue(tool.annotations.read_only_hint)
+                        self.assertIn(RECOVERY_RULE, tool.description)
                     launch = tools["phoenix_terminal_railgun_launch"]
                     self.assertFalse(launch.annotations.read_only_hint)
                     self.assertTrue(launch.annotations.idempotent_hint)

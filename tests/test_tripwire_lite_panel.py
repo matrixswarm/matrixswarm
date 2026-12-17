@@ -3,13 +3,15 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "phoenix"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt6.QtWidgets import QApplication, QMessageBox
+from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
+from matrix_gui.swarm_workspace.cls_lib.agent.config_editors.mixin.list_editor_mixin import ListEditorDialog
 from matrix_gui.core.panel.custom_panels.tripwire_lite import tripwire_lite as panel
 from matrix_gui.swarm_workspace.cls_lib.agent.config_editors.tripwire_lite import TripwireLite as Editor
 
@@ -100,6 +102,47 @@ class PanelTests(unittest.TestCase):
         editor._save()
         self.assertEqual(config["quarantine_roots"], ["/sites/one/public_html/public", "/var/www/two"])
         self.assertEqual(config["watch_paths"], watches)
+
+    def test_import_exact_grants_keeps_watches_and_review_is_required(self):
+        columns = ["path", "recursive", "watch_dirs", "watch_files", "grant_read"]
+        root = "/sites/example/public_html/module"
+        child = root + "/Wip"
+        watch = dict(path=root, recursive=True, watch_dirs=True, watch_files=False, grant_read=True)
+        dlg = ListEditorDialog("Watch Paths", columns, [watch])
+        self.addCleanup(dlg.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "paths.txt"
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(file), "")), \
+                    patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Rejected) as review, \
+                    patch.object(QMessageBox, "warning") as warning:
+                for bad in ("", "/etc", child + "\n" + child, "\n".join(child + str(i) for i in range(33))):
+                    file.write_text(bad)
+                    dlg._import_read_grants()
+                self.assertEqual(warning.call_count, 4)
+                review.assert_not_called()
+                file.write_text(child + "\n" + child + "/src\n")
+                dlg._import_read_grants()
+                self.assertEqual(dlg.get_data(), [watch])
+                review.return_value = QDialog.DialogCode.Accepted
+                dlg._import_read_grants()
+                dlg._import_read_grants()
+                self.assertEqual(dlg.get_data(), [
+                    dict(watch, grant_read=False),
+                    dict(watch, path=child, recursive=False),
+                    dict(watch, path=child + "/src", recursive=False),
+                ])
+
+    def test_guard_read_is_explicit_and_validated_per_directory(self):
+        config = {"watch_paths": [{"path": "/var/www/blog", "grant_read": True}]}
+        editor = Editor(Mock(config=config))
+        editor._save()
+        self.assertTrue(config["watch_paths"][0]["grant_read"])
+        self.assertFalse(config["quarantine_roots"])
+        with patch.object(editor, "_collect_list_data", return_value=[{"path": "/etc", "grant_read": True}]), \
+                patch.object(QMessageBox, "warning") as warning:
+            editor._save()
+            warning.assert_called_once()
+        self.assertEqual(config["watch_paths"][0]["path"], "/var/www/blog")
 
     def test_archiving_requires_approval_and_remains_distinct_from_quarantine(self):
         path = "/var/www/blog/example.php"

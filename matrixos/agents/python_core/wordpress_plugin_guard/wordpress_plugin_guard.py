@@ -57,6 +57,8 @@ def _snapshot_root(cfg, site_id, static_dir):
     root = cfg.get("snapshot_root")
     if root:
         return root
+    if cfg.get("use_agent_snapshots") is True:
+        return os.path.join(static_dir, "wordpress_snapshots")
     legacy = "/opt/swarm/guard/snapshots"
     default = os.path.join(static_dir, "wordpress_snapshots")
     for candidate in (default, legacy):
@@ -64,6 +66,9 @@ def _snapshot_root(cfg, site_id, static_dir):
             os.lstat(os.path.join(candidate, site_id))
         except FileNotFoundError:
             continue
+        except PermissionError as exc:
+            raise PermissionError("Cannot check the existing WordPress baseline. Verify snapshot access "
+                                  "or explicitly choose agent storage in the Workspace.") from exc
         return candidate
     return default
 

@@ -14,8 +14,10 @@ def target(record):
 def prepare_cleanup(vault, deployment_id, enabled):
     records = vault.data.get("deployments", {})
     current = deepcopy(records[deployment_id])
+    current.pop("railgun_pending", None)
     candidates = {key: deepcopy(record) for key, record in records.items()
                   if enabled and key != deployment_id and isinstance(record, dict)
+                  and not record.get("railgun_pending")
                   and current.get("universe") and record.get("universe") == current["universe"]
                   and target(current) is not None and target(record) == target(current)}
     used = False
@@ -40,4 +42,28 @@ def prepare_cleanup(vault, deployment_id, enabled):
             raise RuntimeError("Vault rejected deployment cleanup")
         used = True
         return len(removed)
+    return finish
+
+
+def track_attempt(vault, deployment_id, record):
+    """Resolve a staged attempt without changing other deployment records."""
+    expected = deepcopy(record)
+
+    def finish(*, confirmed):
+        from matrix_gui.modules.vault.services.vault_core_singleton import VaultCoreSingleton
+        if VaultCoreSingleton.get() is not vault:
+            raise RuntimeError("Original vault is no longer active")
+
+        def transform(records):
+            if records.get(deployment_id) != expected:
+                raise RuntimeError("Deployment record changed during launch")
+            if confirmed:
+                records[deployment_id].pop("railgun_pending")
+            else:
+                del records[deployment_id]
+            return records
+
+        if not vault.transform_section("deployments", transform):
+            raise RuntimeError("Vault rejected deployment outcome update")
+
     return finish

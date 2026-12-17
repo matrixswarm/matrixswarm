@@ -237,6 +237,11 @@ class FakeVault:
         self.writes.append(key)
         return True
 
+    def transform_section(self, key, transform):
+        current = self.data.get(key, {})
+        candidate = transform(deepcopy(current))
+        return candidate == current or self.patch(key, candidate)
+
     def get_store(self, name):
         return SimpleNamespace(get_namespace=lambda namespace: {})
 
@@ -449,6 +454,11 @@ class ClownCarGuiTests(SourceFixture):
         self.assertEqual(b"matrix bytes\n", base64.b64decode(decoded["src_embed"]))
         self.assertEqual(b"worker bytes\n", base64.b64decode(decoded["children"][0]["src_embed"]))
         self.assertEqual(hashlib.sha256(b"worker bytes\n").hexdigest(), decoded["children"][0]["hash_bang"])
+        self.assertTrue(record["railgun_pending"])
+        result.launch.call_args.args[-1]["record_outcome"](confirmed=True)
+        confirmed, = self.vault.data["deployments"].values()
+        self.assertNotIn("railgun_pending", confirmed)
+        self.assertEqual(confirmed["encrypted_hash"], record["encrypted_hash"])
 
     def test_full_deployment_cancel_never_encrypts_previews_or_launches(self):
         self.vault.data["last_agent_path"] = str(self.root / "old-location")

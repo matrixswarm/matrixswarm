@@ -15,7 +15,7 @@ from .dialog.railgun import RailgunDialog
 from matrix_gui.modules.vault.services.vault_core_singleton import VaultCoreSingleton
 from matrix_gui.modules.railgun.remote_shell import derive_runtime_capabilities
 from matrix_gui.modules.railgun.quarantine_approval import approve_quarantine
-from matrix_gui.modules.railgun.deployment_cleanup import prepare_cleanup
+from matrix_gui.modules.railgun.deployment_cleanup import prepare_cleanup, track_attempt
 
 class Deploy():
 
@@ -134,6 +134,7 @@ class Deploy():
                 "label": label,
                 "workspace_id": workspace_id,
                 "deployed_at": datetime.now().isoformat(),
+                "railgun_pending": True,
                 "swarm_key": swarm_key_mem,
                 "universe": universe,
                 "encrypted_bundle": bundle,
@@ -165,14 +166,16 @@ class Deploy():
 
             # Persist in vault (single write; CRUD is trivial now)
             vcs = VaultCoreSingleton.get()
-            deployments = deepcopy(vcs.data.get("deployments", {}))
-            deployments[deployment_id] = deployment_record
-            if not vcs.patch("deployments", deployments):
+            def save_attempt(deployments):
+                deployments[deployment_id] = deployment_record
+                return deployments
+
+            if not vcs.transform_section("deployments", save_attempt):
                 QMessageBox.critical(None, "Deployment Save Failed",
                     "The deployment was not saved to the vault. Nothing was launched. "
                     "Resolve the vault write failure before retrying.")
                 return False
-            #self.refresh_lists()
+            opts["record_outcome"] = track_attempt(vcs, deployment_id, deployment_record)
 
             ssh_cfg = opts["railgun_target"]
             if opts.get("remove_previous_deployments"):

@@ -258,6 +258,7 @@ class RailgunDialog(QDialog):
         self.setWindowTitle(f"Railgun Deploy: {ssh_meta.get('host')}")
         self.resize(900, 540)
         self._success_cleanup = opts.get("success_cleanup")
+        self._record_outcome = opts.get("record_outcome")
 
         layout = QVBoxLayout(self)
 
@@ -344,6 +345,12 @@ class RailgunDialog(QDialog):
         self.spinner.stop()
         self.spinner_label.hide()
         self.console.append(f"\n[RAILGUN] Deploy finished (exit={code})")
+        if self._record_outcome:
+            if code == 0 and self.worker.fresh_success:
+                if not self._resolve_record(confirmed=True):
+                    return
+            else:
+                self.console.append("[VAULT] Boot unconfirmed. Deployment details retained for recovery.")
         if self._success_cleanup and code == 0:
             if self.worker.fresh_success and not self.worker._cancel.is_set():
                 cleanup, self._success_cleanup = self._success_cleanup, None
@@ -357,7 +364,26 @@ class RailgunDialog(QDialog):
             else:
                 self.console.append("[CLEANUP] Previous records retained: no fresh successful completion receipt (update MatrixOS helper if needed).")
 
+    def _resolve_record(self, *, confirmed):
+        record_outcome, self._record_outcome = self._record_outcome, None
+        try:
+            record_outcome(confirmed=confirmed)
+        except Exception as error:
+            from matrix_gui.util.exception_diagnostics import log_exception_locations
+            log_exception_locations("Railgun deployment outcome", error)
+            self.console.append("[VAULT WARNING] Could not update deployment status. Inspect the diagnostic log.")
+            return False
+        return True
+
     def fail(self, error):
+        if self._record_outcome:
+            if self.worker.fresh_success:
+                self._resolve_record(confirmed=True)
+            elif not self.worker._remote_started:
+                if self._resolve_record(confirmed=False):
+                    self.console.append("[VAULT] Removed the undispatched attempt.")
+            else:
+                self.console.append("[VAULT] Boot unconfirmed. Deployment details retained for recovery.")
         self.status_label.setText(error)
         self.spinner.stop()
         self.spinner_label.hide()
