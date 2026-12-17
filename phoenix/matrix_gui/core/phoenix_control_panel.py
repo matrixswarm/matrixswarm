@@ -238,7 +238,8 @@ class PhoenixControlPanel(QWidget):
                 if isinstance(meta, dict)
             ]
             choices.sort(
-                key=lambda item: str(item[1].get("deployed_at") or ""),
+                key=lambda item: (not item[1].get("railgun_pending"),
+                                  str(item[1].get("deployed_at") or "")),
                 reverse=True,
             )
 
@@ -247,6 +248,8 @@ class PhoenixControlPanel(QWidget):
                 deployed_at = str(meta.get("deployed_at") or "").strip()
                 stamp = deployed_at.replace("T", " ")[:16] if deployed_at else "unknown time"
                 display = f"{label} · {stamp} · {str(dep_id)[:6]}"
+                if meta.get("railgun_pending"):
+                    display += " · Boot unconfirmed"
                 self.deployment_selector.addItem(display, dep_id)
                 index = self.deployment_selector.count() - 1
                 self.deployment_selector.setItemData(

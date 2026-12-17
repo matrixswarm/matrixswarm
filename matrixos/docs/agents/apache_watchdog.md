@@ -12,10 +12,10 @@ The agent operates in a loop with the following logic:
 
 1.  **Check Service**: It uses `systemctl is-active` to verify if the Apache service is running.
 2.  **Check Ports**: It uses the `ss` command to ensure that the configured web ports (e.g., 80, 443) are open and listening.
-3.  **Take Action**:
-    * If both checks pass, it logs that the service is healthy.
-    * If either check fails, it logs the failure, sends an alert to configured relay agents (like `discord_relay`), and attempts to restart the Apache service using `systemctl restart`.
-4.  **Fail-Safe**: If the restart command fails multiple times in a row (exceeding `restart_limit`), the watchdog will disable itself to prevent a destructive restart loop and send a final alert that it has been disabled.
+3.  **Track changes in health**. The first check establishes a baseline. After that, the watchdog sends notifications on state changes, subject to the configured roles and cooldown.
+    * If the service stops or a required port becomes unavailable, the watchdog sends a `critical` alert, reports `DOWN` with severity `CRITICAL` to Forensic Detective, and attempts a restart.
+    * Once the service and required ports pass their checks again, it sends an `info` alert and reports `RECOVERED` with severity `INFO`. A successful restart command alone does not trigger recovery.
+4.  **Limit restarts**. If all `restart_limit` attempts fail, the watchdog disables further automatic restarts and logs a critical error.
 
 ---
 ## Configuration

@@ -77,14 +77,16 @@ class TripwireLite(BaseEditor, ServiceRolesMixin, ListEditorMixin):
             "Directory event watches: enable watch_dirs and disable watch_files; "
             "enable recursive for subdirectories. For a protected file, watch its "
             "readable parent directory instead of granting access to its contents. "
-            "Direct file watches require file read permission. Remove retired paths."
+            "Direct file watches require file read permission. Select grant_read for Railgun "
+            "to request read and traversal on that directory for the whole swarm account. "
+            "Parent traversal and access to files and subdirectories must already exist."
         )
         watch_help.setWordWrap(True)
         self.layout.addRow(watch_help)
         self._build_list_section(
             label="👁️ Watch Paths",
             data=cfg.get("watch_paths", []),
-            columns=["path", "recursive", "watch_dirs", "watch_files"],
+            columns=["path", "recursive", "watch_dirs", "watch_files", "grant_read"],
             attr_name="watch_paths"
         )
 
@@ -174,6 +176,14 @@ class TripwireLite(BaseEditor, ServiceRolesMixin, ListEditorMixin):
 
         # WATCH PATHS: list of dicts exactly matching expected structure
         watch_paths = self._collect_list_data("watch_paths")
+
+        try:
+            for entry in watch_paths:
+                if isinstance(entry, dict) and entry.get("grant_read") is True:
+                    validate_quarantine_root(entry.get("path"))
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid monitoring directory", str(exc))
+            return
 
         # IGNORE PATHS: collapse dict → list of strings
         ignore_paths = [x["path"] for x in self._collect_list_data("ignore_paths")]

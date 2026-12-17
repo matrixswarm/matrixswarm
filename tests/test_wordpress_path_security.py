@@ -304,6 +304,11 @@ class WordpressPathSecurityTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 scope["_snapshot_root"]({}, "site1", static)
 
+    def test_new_site_can_explicitly_skip_legacy_lookup(self):
+        with patch.object(os, "lstat", side_effect=AssertionError("unexpected lookup")):
+            self.assertEqual(scope["_snapshot_root"]({"use_agent_snapshots": True}, "site1", "/static"),
+                             "/static/wordpress_snapshots")
+
     def test_explicit_snapshot_root_is_preserved(self):
         self.assertEqual(scope["_snapshot_root"]({"snapshot_root": "/custom"}, "site1", "/static"), "/custom")
 

@@ -211,7 +211,7 @@ class TerminalClientIdentity:
         return call_terminal(
             self.data_dir,
             "alerts.read",
-            params,
+            params, timeout=60,
         )
 
     def _operation(self, method, deployment_id, **fields):

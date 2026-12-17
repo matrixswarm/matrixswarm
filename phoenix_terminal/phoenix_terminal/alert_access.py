@@ -11,6 +11,17 @@ from typing import Any
 from .bridge.sanitize import redact_log_line
 
 
+# Keep the same recovery criterion in Phoenix and in clients that see only tool descriptions.
+RECOVERY_RULE = (
+    "Before declaring recovery, use phoenix_terminal_logs once per relevant agent when permitted. "
+    "Check both the original watchdog and an independent monitor (for websites, Site Sentinel). "
+    "Report service and endpoint status separately. A heartbeat, restart, INFO alert or recorder copy "
+    "cannot prove end-to-end recovery. Require a fresh independent success for the same target and boot "
+    "after its latest failure. Cite timestamps. If the latest check failed, keep that target OPEN. "
+    "If evidence is missing, stale or conflicting, report recovery UNCONFIRMED. "
+    "Never mark the overall incident resolved while any affected target is open or unconfirmed."
+)
+
 MAX_ALERTS_PER_DEPLOYMENT = 500
 MAX_ALERT_PAGE = 200
 MAX_ALERT_TEXT = 4000

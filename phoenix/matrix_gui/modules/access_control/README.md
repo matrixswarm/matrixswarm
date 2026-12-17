@@ -257,7 +257,11 @@ does not change the target revision. Closing settings leaves the live gateway
 running; **Close AI connections** revokes it but allows reopening in the same
 unlock. **Kill AI** latches it off until a fresh vault unlock.
 
-Live alert subscriptions, Railgun launches and custom panel actions await their
+Live alerts require a separate `alerts.read` grant plus Connect, an updated
+Matrix WebSocket and a signed boot check on every read. See [Gemma pilot](GEMMA_PILOT.md).
+No alert is automatically sent to a model.
+
+Railgun launches and custom panel actions await their
 own typed adapters. They are not enabled by a forged policy or by generic method
 forwarding. No network operation, swarm mutation or functional test is performed
 by importing/configuring the gateway.

@@ -6,7 +6,6 @@ No native session subprocess, legacy action bridge or arbitrary panel is used.
 """
 from copy import deepcopy
 import importlib
-import json
 from pathlib import Path
 import re
 import sys
@@ -14,12 +13,12 @@ import threading
 import uuid
 
 from PyQt6.QtCore import QObject, QTimer, Qt, pyqtSignal
-from PyQt6.QtWidgets import QLabel, QPlainTextEdit, QVBoxLayout, QWidget
 
+from .inspection_workspace import InspectionWorkspace
 from .models import AccessDenied, Permission, Target
 
 
-SUPPORTED = frozenset({"swarms.list", "agents.list", "logs.read", "sessions.list", "sessions.open"})
+SUPPORTED = frozenset({"swarms.list", "agents.list", "logs.read", "alerts.read", "sessions.list", "sessions.open"})
 
 
 def _load_terminal():
@@ -39,11 +38,11 @@ def _load_terminal():
 
 
 _load_terminal()
-from phoenix_terminal.connection_broker import TerminalConnectionBroker, TerminalSnapshot
+from phoenix_terminal.connection_broker import TerminalConnectionBroker, TerminalSnapshot, _exact_params, _plain
 from phoenix_terminal.connection_approval import ApprovalResource
 from phoenix_terminal.bridge.qt_dispatcher import QtBridgeDispatcher
 from phoenix_terminal.terminal_server import TerminalRequestServer
-from .session_diagnostics import LiveSessionOperations, SessionDiagnostics, live_target
+from .session_diagnostics import LiveReadFailure, LiveSessionOperations, SessionDiagnostics, live_target
 from phoenix_terminal.vault_console import public_inventory
 from matrix_gui.modules.vault.terminal_access_policy import validate_policy, allows, deployment_ids, vault_revision
 
@@ -93,6 +92,15 @@ class _Lease:
                         connection_id=grant.connection_id, token=grant.token,
                         request_id=uuid.uuid4().hex)
                 return handoff()
+
+
+class _WorkspaceLease(_Lease):
+    def __init__(self, broker, request_id, actions, deployment_id, cancel):
+        super().__init__(broker, request_id, actions, deployment_id)
+        self.cancel = cancel
+
+    def __call__(self):
+        return not self.cancel.is_set() and super().__call__()
 
 
 class LiveConnectionBroker(TerminalConnectionBroker):
@@ -169,6 +177,29 @@ class LiveConnectionBroker(TerminalConnectionBroker):
                 or not isinstance(params.get("client_secret"), str)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{43}", params["client_secret"])):
             raise AccessDenied("Invalid MCP client credential")
+        if method == "alerts.read":
+            # Unlike Terminal's local buffer this requires a signed network
+            # read. Never hold the broker lock over transport or Qt calls.
+            names = {"request_id", "client_secret", "deployment_id", "after", "limit"}
+            if isinstance(params, dict) and "stream_id" in params:
+                names.add("stream_id")
+            _exact_params(params, names)
+            dep_id = _plain(params["deployment_id"], "Deployment ID", maximum=256)
+            after, limit, stream = params["after"], params["limit"], params.get("stream_id")
+            if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 200:
+                raise ValueError("Use a nonnegative cursor and a page size from 1 to 200")
+            if (stream is not None or after) and (
+                    not isinstance(stream, str) or not re.fullmatch(r"[a-f0-9]{32}", stream)):
+                raise ValueError("Use the current stream_id or restart with after=0")
+            with self._lock:
+                self._expire_locked()
+                record = self._record_for(params["request_id"], params["client_secret"])
+                if self._closed or record.state != "approved" or not any(
+                        r.deployment_id == dep_id and method in r.operations for r in record.request.resources):
+                    raise AccessDenied("Alert access is not approved for this deployment")
+                lease = self._operation_lease(record, method, dep_id)
+            result = self.session_operations.alerts(dep_id, lease, after, limit, stream)
+            return self.guard_result(method, params, result)
         value = super().handle(method, params)
         if method == "connection.disconnect":
             with self._lock:
@@ -186,7 +217,7 @@ class LiveConnectionBroker(TerminalConnectionBroker):
                 record = self._record_for(params["request_id"], params["client_secret"])
                 self._operation_lease(record, method, params["deployment_id"]).commit()
                 grant = self.grants[params["request_id"]]
-                if method in {"swarms.list", "agents.list", "logs.read", "swarm.inspect", "sessions.open"}:
+                if method in {"swarms.list", "agents.list", "logs.read", "alerts.read", "swarm.inspect", "sessions.open"}:
                     binding = result.get("session_binding")
                     if binding is None or not self.session_operations.current(
                             params["deployment_id"], grant.connection_id, binding):
@@ -251,27 +282,32 @@ class _Sessions:
                 else:
                     if len(runtime.views) >= 32:
                         raise AccessDenied("AI inspection tab capacity reached")
-                    tab = QWidget()
-                    layout = QVBoxLayout(tab)
-                    heading = QLabel("Live Phoenix AI session — read only. Waiting for a verified swarm boot; no native agent panel actions.")
-                    heading.setTextFormat(Qt.TextFormat.PlainText)
-                    heading.setWordWrap(True)
-                    layout.addWidget(heading)
-                    text = QPlainTextEdit()
-                    text.setReadOnly(True)
-                    text.setPlainText("Waiting for an approved inventory or inspection request from Gemma.")
-                    layout.addWidget(text)
+                    resource = next(r for r in runtime.broker.snapshot.resources if r.deployment_id == dep_id)
+                    target = runtime.remote.targets[dep_id]
                     session_id = uuid.uuid4().hex
-                    session = SessionDiagnostics(runtime.remote.targets[dep_id], session_id, lease, runtime)
+                    inventory = _Lease(runtime.broker, lease.request_id, ("agents.list",), dep_id)
+                    logs = _Lease(runtime.broker, lease.request_id, ("logs.read",), dep_id)
+                    alerts = _Lease(runtime.broker, lease.request_id, ("alerts.read",), dep_id)
+                    allowed = {method for method, grant in (("agents.list", inventory), ("logs.read", logs),
+                                                            ("alerts.read", alerts))
+                               if grant()}
+                    if {"agents.list", "logs.read"} <= allowed:
+                        allowed.add("swarm.inspect")
+                    tab = InspectionWorkspace(
+                        resource.label, dep_id, target.universe, session_id,
+                        target.expected if "logs.read" in allowed else (), allowed,
+                        lambda method, agent: runtime.workspace_read(key, method, agent),
+                    )
+                    session = SessionDiagnostics(target, session_id, lease, runtime,
+                                                 alert_lease=alerts if "alerts.read" in allowed else None)
                     try:
                         session.start()
                     except Exception:
                         session.close()
                         tab.deleteLater()
                         raise
-                    runtime.views[key] = (session_id, tab, text, lease, session, heading)
-                    label = next(r.label for r in runtime.broker.snapshot.resources if r.deployment_id == dep_id)
-                    index = runtime.cockpit.tab_stack.addTab(tab, f"AI · {label}")
+                    runtime.views[key] = (session_id, tab, tab.text, lease, session, tab.heading)
+                    index = runtime.cockpit.tab_stack.addTab(tab, f"AI · {resource.label}")
                     runtime.cockpit.tab_stack.setCurrentIndex(index)
                     state = "opened"
             runtime.update_count()
@@ -283,6 +319,7 @@ class _Sessions:
 
 class LiveGateway(QObject):
     evidence_ready = pyqtSignal(object)
+    workspace_finished = pyqtSignal(object)
 
     def __init__(self, cockpit, vault, data_dir):
         super().__init__(cockpit)
@@ -309,10 +346,7 @@ class LiveGateway(QObject):
                 if not ops:
                     continue
                 target = None
-                if set(ops) & {"swarms.list", "agents.list", "logs.read"}:
-                    target = live_target(data, dep_id)
-                    targets[dep_id] = target
-                elif "sessions.open" in ops:
+                if set(ops) & {"swarms.list", "agents.list", "logs.read", "alerts.read", "sessions.open"}:
                     target = live_target(data, dep_id)
                     targets[dep_id] = target
                 resources.append(ApprovalResource(dep_id, item["deployment"].get("label") or dep_id,
@@ -327,7 +361,7 @@ class LiveGateway(QObject):
         self.dispatcher = QtBridgeDispatcher(_Sessions(self), timeout_seconds=5)
         self.dispatcher.setParent(self)
         handlers = {"swarms.list": self.remote.inventory, "agents.list": self.remote.agents,
-                    "logs.read": self.remote.logs, "swarm.inspect": self.remote.inspect,
+                    "alerts.read": self.remote.alerts, "logs.read": self.remote.logs, "swarm.inspect": self.remote.inspect,
                     "sessions.list": self._sessions, "sessions.open": self._sessions}
         self.broker = LiveConnectionBroker(vault, snapshot, handlers)
         self.broker.session_operations = self.remote
@@ -336,6 +370,7 @@ class LiveGateway(QObject):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._refresh)
         self.evidence_ready.connect(self._show_evidence, Qt.ConnectionType.QueuedConnection)
+        self.workspace_finished.connect(self._finish_workspace_read, Qt.ConnectionType.QueuedConnection)
         try:
             self.server.start()
         except Exception:
@@ -395,9 +430,71 @@ class LiveGateway(QObject):
                 raise
         return result
 
+    def workspace_read(self, key, method, agent_id):
+        row = self.views.get(key)
+        if self.closed or row is None or not row[1].ready or row[1].request is not None:
+            return
+        actions = {
+            "agents.list": ("agents.list",),
+            "swarm.inspect": ("agents.list", "logs.read"),
+            "logs.read": ("logs.read",),
+            "alerts.read": ("alerts.read",),
+        }.get(method)
+        if actions is None:
+            return
+        _, dep_id = key
+        if method == "logs.read" and agent_id not in {
+            node["universal_id"] for node in row[4].target.expected
+        }:
+            return
+        tab = row[1]
+        cancel = tab.begin(method)
+        lease = _WorkspaceLease(self.broker, row[3].request_id, actions, dep_id, cancel)
+
+        def collect():
+            result = error = None
+            try:
+                lease.commit()
+                if method == "logs.read":
+                    result = self.remote.logs(dep_id, agent_id, lease)
+                elif method == "alerts.read":
+                    result = self.remote.alerts(dep_id, lease)
+                elif method == "agents.list":
+                    result = self.remote.agents(dep_id, lease)
+                else:
+                    result = self.remote.inspect(dep_id, lease)
+            except PermissionError:
+                error = "The current approval does not permit this read."
+            except LiveReadFailure as failure:
+                error = f"Diagnostic read failed ({failure.code})."
+            except Exception:
+                error = "Diagnostic read failed. Check the connection and try again."
+            try:
+                self.workspace_finished.emit((key, cancel, lease, method, result, error))
+            except RuntimeError:
+                pass  # Phoenix can close while a bounded read is unwinding.
+
+        threading.Thread(target=collect, name="phoenix-ai-workspace-read", daemon=True).start()
+
+    def _finish_workspace_read(self, event):
+        key, cancel, lease, method, result, error = event
+        row = self.views.get(key)
+        if self.closed or row is None or row[1].request is not cancel:
+            return
+        tab = row[1]
+        tab.request = None
+        tab.update_controls()
+        if cancel.is_set():
+            tab.status.setText("Diagnostic read cancelled.")
+        elif error:
+            tab.status.setText(error)
+        else:
+            tab.status.setText("The result is unavailable for the current approval or swarm boot.")
+            self._show_evidence((lease, key[1], result), method)
+
     def _dispatch(self, method, params):
         result = self.broker.handle(method, params)
-        if method in {"swarms.list", "agents.list", "logs.read", "swarm.inspect"}:
+        if method in {"swarms.list", "agents.list", "logs.read", "alerts.read", "swarm.inspect"}:
             with self.broker._lock:
                 record = self.broker._record_for(params["request_id"], params["client_secret"])
                 lease = self.broker._operation_lease(record, method, params["deployment_id"])
@@ -418,7 +515,7 @@ class LiveGateway(QObject):
                         "session_binding": session.binding()}))
                 break
 
-    def _show_evidence(self, event):
+    def _show_evidence(self, event, method=None):
         try:
             lease, dep_id, result = event
             if (self.closed or not lease()
@@ -427,7 +524,7 @@ class LiveGateway(QObject):
             row = self.views.get((lease.connection_id, dep_id))
             if row:
                 binding = result.get("session_binding")
-                if binding is not None and not row[4].current(binding):
+                if binding is not None and (not row[4].connected.is_set() or not row[4].current(binding)):
                     return
                 def display():
                     if binding is not None:
@@ -455,7 +552,7 @@ class LiveGateway(QObject):
                     else:
                         row[5].setText("Live Phoenix AI session — read only. "
                             "Diagnostic boot binding unavailable; no verified diagnostic evidence received.")
-                    row[2].setPlainText(json.dumps(result, indent=2, ensure_ascii=False))
+                    row[1].show_evidence(lease, binding, result, method)
                 lease.commit(display)
         except (PermissionError, RuntimeError):
             pass  # A queued result can expire before Qt consumes it.
@@ -473,6 +570,14 @@ class LiveGateway(QObject):
             for key, row in tuple(self.views.items()):
                 if not row[3]() or row[4].closed:
                     self.close_tab(row[1])
+                    continue
+                tab, session = row[1], row[4]
+                tab.ready = (session.readiness() or {}).get("state") == "ready" and session.connected.is_set()
+                tab.update_controls()
+                if tab.evidence_scope is not None:
+                    lease, binding = tab.evidence_scope
+                    if not lease() or (binding is not None and (not tab.ready or not session.current(binding))):
+                        tab.clear_evidence()
             if self.prompt is None:
                 request = self.broker.next_approval()
                 if request:
@@ -504,8 +609,9 @@ class LiveGateway(QObject):
     def close_tab(self, tab):
         for key, row in tuple(self.views.items()):
             if row[1] is tab:
+                row[1].cancel_request()
                 row[4].close()
-                row[2].clear()
+                row[1].clear_evidence()
                 index = self.cockpit.tab_stack.indexOf(tab)
                 if index >= 0:
                     self.cockpit.tab_stack.removeTab(index)

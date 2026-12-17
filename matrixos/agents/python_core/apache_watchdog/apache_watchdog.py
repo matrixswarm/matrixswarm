@@ -148,7 +148,7 @@ class Agent(BootAgent, AgentSummaryMixin):
             return True
         return False
 
-    def send_simple_alert(self, message=None):
+    def send_simple_alert(self, message=None, *, level="critical"):
 
         try:
 
@@ -173,7 +173,7 @@ class Agent(BootAgent, AgentSummaryMixin):
                 "server_ip": server_ip,
                 "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "universal_id": self.command_line_args.get("universal_id", "unknown"),
-                "level": "critical",
+                "level": level,
                 "msg": message,
                 "formatted_msg": f"📣 Apache Watchdog\n{message}",
                 "cause": "Apache Sentinel Alert",
@@ -186,7 +186,8 @@ class Agent(BootAgent, AgentSummaryMixin):
                 block="DROP_ALERT"
             )
 
-            pk1.set_packet(pk2,"content")
+            pk1.set_auto_fill_sub_packet(False)
+            pk1.set_packet(pk2, "content")
 
             for ep in endpoints:
                 pk1.set_payload_item("handler", ep.get_handler())
@@ -223,6 +224,7 @@ class Agent(BootAgent, AgentSummaryMixin):
                 "metrics": metrics if metrics is not None else {}
             })
 
+            pk1.set_auto_fill_sub_packet(False)
             pk1.set_packet(pk2, "content")
 
             for ep in endpoints:
@@ -298,7 +300,7 @@ class Agent(BootAgent, AgentSummaryMixin):
                 if is_healthy:
                     self.log("[WATCHDOG] ✅ Service has recovered.")
                     if self.alert_role and self.should_alert("apache-recovered"):
-                        self.send_simple_alert("✅ Apache has recovered and is now online.")
+                        self.send_simple_alert("✅ Apache has recovered and is now online.", level="info")
                     if self.report_role:
                         self.send_data_report("RECOVERED", "INFO", "Service is back online and ports are open.")
                 else:

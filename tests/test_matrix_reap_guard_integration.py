@@ -1,5 +1,9 @@
 """Exercise real Matrix handlers through signed lifecycle publication."""
 import importlib.util
+import json
+import time
+import uuid
+from datetime import datetime
 import os
 from pathlib import Path
 import sys
@@ -60,6 +64,66 @@ class MatrixGuardIntegrationTests(unittest.TestCase):
     def read_map(self):
         return revision.read_reap_authorization(self.fd, public_key=self.agent.matrix_pub,
             universe='universe', boot_id='boot', generation='generation')[0]
+
+    def prepare_health_scan(self):
+        a = self.agent
+        a._runtime_comm_root_fd = self.fd
+        a._last_consciousness_scan = 0
+        a._service_manager_services = [
+            json.loads((ROOT / "phoenix" / "agents_meta" / f"{name}.json").read_text())
+            for name in ("alert_recorder", "telegram_relay")
+        ]
+        a.pass_packet = Mock(return_value=True)
+        base = Path(a.path_resolution["comm_path"]) / "target"
+        spawn = base / "spawn"
+        spawn.mkdir(parents=True)
+        (base / "hello.moto").mkdir()
+        (base / "hello.moto" / "poke.worker.60.0.0").touch()
+        now = int(time.time())
+        for age in (600, 500, 400, 60, 31, 5):
+            stamp = datetime.fromtimestamp(now - age).strftime("%Y%m%d%H%M%S%f")
+            record = spawn / f"{stamp}_{uuid.uuid4()}.spawn"
+            record.touch()
+            os.utime(record, (now - age, now - age))
+        return now, spawn
+
+    def test_only_committed_spawn_transitions_reach_recorder_without_gui(self):
+        now, spawn = self.prepare_health_scan()
+        a = self.agent
+        def scan(offset):
+            a._last_consciousness_scan = 0
+            with patch.object(module.time, "time", return_value=now + offset):
+                a._perform_agent_consciousness_scan()
+            return a._agent_tree_master.get_node("target")
+
+        node = scan(0)
+        self.assertEqual(node["agent_status"]["threads"]["worker"]["status"], "alive")
+        self.assertEqual(node["meta"]["threads"][0]["thread"], "worker")
+        self.assertEqual(node["meta"]["spawn"], 6)
+        self.assertEqual(len(node["meta"]["spawn_info"]), 5)
+        self.assertTrue(node["meta"]["flipping"])
+        packet, destination = a.pass_packet.call_args.args
+        self.assertEqual(destination, "alert-recorder")
+        self.assertEqual(packet.get_packet()["handler"], "cmd_send_alert_msg")
+        self.assertIn("3 spawns in the last 60s", packet.get_packet()["content"]["msg"])
+        scan(0)
+        hidden = spawn.rename(spawn.with_name("missing"))
+        self.assertIsNone(scan(1)["agent_status"]["spawn"]["flip_tripping"])
+        hidden.rename(spawn)
+        scan(0)
+        a.pass_packet.assert_called_once()
+        self.assertFalse(scan(61)["meta"]["flipping"])
+        scan(90)
+        self.assertEqual(a.pass_packet.call_count, 2)
+        self.assertIn("window cleared", a.pass_packet.call_args.args[0].get_packet()["content"]["msg"])
+
+    def test_failed_tree_save_does_not_publish_restart_observations(self):
+        self.prepare_health_scan()
+        self.agent.save_agent_tree_master = Mock(return_value=False)
+        with self.assertRaisesRegex(RuntimeError, "Agent status could not be saved"):
+            self.agent._perform_agent_consciousness_scan()
+        self.agent.pass_packet.assert_not_called()
+        self.assertNotIn("agent_status", self.agent._agent_tree_master.get_node("target"))
 
     def test_restart_commits_real_handler_and_locked_noop_preserves_revision(self):
         self.assertTrue(self.agent._cmd_restart_subtree({'target_universal_id': 'target'}, {}))

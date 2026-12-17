@@ -21,9 +21,13 @@ node = Mock(config={"snapshot_root": "/opt/swarm/existing", "service-manager": [
     "plugin.guard.quarantine@cmd_quarantine_plugin", "plugin.guard.delete_quarantined@cmd_delete_quarantined_plugin"
 ]}]})
 editor = WordpressPluginGuard(node)
+assert not editor.grant_read.isChecked()
+assert not editor.use_agent_snapshots.isChecked()
+editor.grant_read.setChecked(True)
 assert not editor.quarantine_service.isChecked()
 editor.quarantine_service.setChecked(True)
 editor._save()
+assert node.config["grant_read"] is True
 assert node.config["quarantine_service"] is True
 assert node.config["snapshot_root"] == "/opt/swarm/existing"
 assert node.config["service-manager"][0]["role"] == [

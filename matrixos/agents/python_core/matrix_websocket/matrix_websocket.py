@@ -2,6 +2,7 @@
 # Gemini Docstrings
 import sys
 import os
+from pathlib import Path
 sys.path.insert(0, os.getenv("SITE_ROOT"))
 sys.path.insert(0, os.getenv("AGENT_PATH"))
 
@@ -900,6 +901,15 @@ class Agent(BootAgent):
                 return
 
             if bool(encrypt_outgoing):
+                # Stamp the actual boot and immediate sender inside the signed
+                # envelope, including for broadcasts forwarded via RPC.
+                if content.get("handler") == "swarm_feed.alert" and isinstance(content.get("content"), dict):
+                    verified = bool(self.encryption_enabled and identity and identity.has_verified_identity())
+                    alert = dict(content["content"], origin_verified=verified)
+                    if verified:
+                        alert["origin"] = sender
+                    content = dict(content, content=alert,
+                                   runtime_id=Path(self.path_resolution["comm_path"]).parent.name)
                 content = self._secure_payload(content)
 
             content = json.dumps(content, separators=(",", ":"), sort_keys=False)

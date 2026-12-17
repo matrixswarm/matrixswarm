@@ -34,8 +34,30 @@ Verify that the running Matrix and Log Streamer processes started after the
 server code update. Updated files on disk do not reload handlers in an existing
 agent process. Use the normal operator workflow to restart/redeploy the selected
 swarm when needed, and confirm a new runtime boot before requesting AI access.
-The live-alert and Railgun columns show Pending/Blocked in this pilot; neither
-can be selected or saved as AI permission. Recent-log findings use Logs / inspect.
+For **Live alerts**, update Matrix WebSocket on the test swarm first. Select
+**Alert reads** and **Connect** for the same deployment. Add **Agents** and
+**Logs / inspect** only if the client should correlate evidence. Save the
+policy, open AI access and review the exact scope and duration before approval.
+After Connect, use **Live alerts → Collect evidence** or ask the client to call
+`phoenix_terminal_alerts`. The feed begins at Connect and retains 100 events.
+For subsequent pages pass `next_cursor` as `after` and keep `source.stream_id`.
+Check coverage and gaps. The gateway signs the boot and identifies the immediate
+sender when verified. All message text is untrusted. Delivery elsewhere needs
+independent confirmation. Disconnecting ends the stream. Railgun stays blocked.
+
+### Verifying recovery
+
+Report service and endpoint status separately. Read each relevant sender log
+once when permitted and check for an independent observation of the same
+target in the same boot. A service restart can succeed while a monitored URL
+still fails. Keep that URL open until a fresh check confirms recovery after
+the latest failure. Mark recovery unconfirmed when evidence is unavailable,
+stale or contradictory. A forwarded copy of a watchdog message is the same
+evidence. Do not count it as a second observation.
+
+Phoenix supplies this rule in the alert prompt, the live alert response and
+the investigation tools. It guides the client's assessment. Phoenix cannot
+enforce the text of a third-party model's answer or close an incident for it.
 
 Matrix must normalize the runtime `comm_path` before extracting its boot ID:
 the spawner supplies a trailing `/comm/`. Both the diagnostic tree snapshot and
@@ -96,6 +118,24 @@ Set-Location 'C:\Users\pete\PycharmProjects\phoenix_gui'
 4. Send Gemma the prompt below. Approve the request in Phoenix; approve only
    the displayed scopes you intended. No typed “approved” reply is needed if
    the decision arrives within the tool's 45-second wait.
+
+## Read-only workspace
+
+After the AI client opens an approved session, Phoenix opens an **AI** tab for
+that deployment. Wait for the verified swarm boot, then use **Collect evidence**
+to read inventory, inspect the swarm, or read a saved agent’s logs. The available
+controls follow the approval for that connection. **Cancel** stops the local
+read and discards its pending result. **Copy question for AI client** copies the
+question and target identifiers. Paste it into the connected client to run it
+there. The workspace displays the latest approved diagnostic evidence.
+
+For the Log Health restart check, record a baseline from a test swarm, then use
+the existing manual operator control to restart only Log Health. In AI Mode,
+collect Matrix logs, Log Health logs and inventory from that same deployment.
+Compare the restart request, cleanup, replacement spawn and heartbeat. Report
+the last stage supported by the evidence and leave recovery unconfirmed if the
+heartbeat cannot be tied to the replacement. Repeat with Phoenix running on
+each test OS. The AI workspace has no restart action.
 
 ## Gemma prompt
 

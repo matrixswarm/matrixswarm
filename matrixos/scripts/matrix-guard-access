@@ -1,0 +1,334 @@
+"""Railgun-only Linux directory ACL reconciliation. Never installed in sudoers."""
+import base64
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+
+STATE = Path("/etc/matrixswarm/guard-access")
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+COMPONENT = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,254}")
+
+
+def validate(entries):
+    if not isinstance(entries, list) or len(entries) > 32:
+        raise ValueError("Invalid monitoring plan")
+    for item in entries:
+        if not isinstance(item, dict) or set(item) != {"uid", "kind", "path", "recursive", "files"}:
+            raise ValueError("Invalid monitoring fields")
+        if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", item["uid"])
+                or item["kind"] not in ("watch", "plugin")
+                or any(type(item[k]) is not bool for k in ("recursive", "files"))):
+            raise ValueError("Invalid monitoring options")
+        path = item["path"]
+        parts = path.split("/")[1:]
+        if (len(path) > 512 or not path.startswith("/") or len(parts) < 3
+                or not all(COMPONENT.fullmatch(part) for part in parts)
+                or not (parts[:2] == ["var", "www"] or
+                        (parts[0] == "sites" and parts[2] == "public_html"))):
+            raise ValueError("Invalid web directory")
+        if item["kind"] == "plugin" and (len(parts) < 5 or parts[-2:] != ["wp-content", "plugins"]
+                                         or not item["recursive"] or not item["files"]):
+            raise ValueError("Invalid plugin monitoring request")
+
+
+@contextmanager
+def directory(path):
+    """Pin each component without following a link. Never change a replacement inode."""
+    fd = os.open("/", DIR_FLAGS)
+    try:
+        for part in path.split("/")[1:]:
+            new = os.open(part, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = new
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def physical_root(path):
+    """Allow only the administrator's relative public_html -> releases/<id> alias."""
+    if not path.startswith("/sites/"):
+        return path
+    parts = path.split("/")
+    site = "/".join(parts[:3])
+    with directory(site) as fd:
+        link = os.stat("public_html", dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISLNK(link.st_mode):
+            return path
+        parent = os.fstat(fd)
+        if link.st_uid or parent.st_uid or parent.st_mode & 0o022:
+            raise ValueError("Untrusted public_html alias")
+        target = os.readlink("public_html", dir_fd=fd).split("/")
+        if len(target) != 2 or target[0] != "releases" or not COMPONENT.fullmatch(target[1]):
+            raise ValueError("Invalid release alias")
+    # The target is opened component by component with O_NOFOLLOW.
+    return "/".join(parts[:3] + target + parts[4:])
+
+
+def identity(fd):
+    info = os.fstat(fd)
+    return [info.st_dev, info.st_ino, info.st_uid, info.st_gid]
+
+
+def acl(fd, replacement=None):
+    # Restrict operations to the access ACL. Default ACLs remain unchanged.
+    args = (["/usr/bin/getfacl", "-acpEn"] if replacement is None else
+            ["/usr/bin/setfacl", "-n", "--set-file=-"])
+    result = subprocess.run(args + [f"/proc/self/fd/{fd}"], pass_fds=(fd,),
+                            input=replacement or "", capture_output=True, text=True,
+                            timeout=5, check=True, env={"LC_ALL": "C"})
+    return result.stdout.strip() + "\n"
+
+
+def with_read_access(original, uid):
+    """Never widen an existing mask or replace an administrator's named grant."""
+    lines = original.splitlines()
+    user = f"user:{uid}:"
+    if any(line.startswith(user) for line in lines):
+        raise ValueError("Existing account ACL needs administrator review")
+    mask = next((line for line in lines if line.startswith("mask::")), None)
+    if mask:
+        if mask[-3] != "r" or mask[-1] != "x":
+            raise ValueError("Existing ACL mask restricts access. Review it manually")
+    else:
+        group = next(line for line in lines if line.startswith("group::"))
+        lines.insert(-1, f"mask::r{group[-2]}x")
+    i = 1
+    while lines[i].startswith("user:") and int(lines[i].split(":")[1]) < uid:
+        i += 1
+    lines.insert(i, user + "r-x")
+    return "\n".join(lines) + "\n"
+
+
+def save(path, data):
+    # Persist intent before the first change so an interrupted run can be undone.
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+    with directory(str(path.parent)) as fd:
+        os.fsync(fd)
+
+
+def restore(records):
+    failures = []
+    for path, record in reversed(list(records.items())):
+        try:
+            with directory(path) as fd:
+                if identity(fd) != record["identity"]:
+                    raise ValueError("directory identity changed")
+                current = acl(fd)
+                if current == record["before"]:
+                    continue
+                if current != record["after"]:
+                    raise ValueError("access ACL changed")
+                acl(fd, record["before"])
+                if acl(fd) != record["before"]:
+                    raise ValueError("restore could not be verified")
+        except Exception as exc:
+            failures.append(f"{path} ({exc})")
+    if failures:
+        raise RuntimeError("Review retained grant journal for " + ", ".join(failures))
+
+
+def probe(item, shallow=False):
+    """Runs unprivileged. No ACL edits, file contents or child names in output."""
+    path = item["path"]
+    if path != "." and not os.access(os.path.dirname(path), os.X_OK):
+        return 3
+    if not os.access(path, os.R_OK | os.X_OK):
+        return 2
+    if shallow:
+        return 0
+    count = 0
+    pending = [path]
+    while pending:
+        folder = pending.pop()
+        if not os.access(folder, os.R_OK | os.X_OK):
+            return 4
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                count += 1
+                if count > 50000:
+                    return 5
+                if entry.is_symlink():
+                    if item["kind"] == "plugin":
+                        return 6
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if item["recursive"]:
+                        pending.append(entry.path)
+                elif item["files"] and not os.access(entry.path, os.R_OK):
+                    return 4
+    return 0
+
+
+def check_as(account, item, shallow=False, *, pinned_child_fd=None):
+    # A parent in the same plan may not be traversable yet. Probe only the
+    # pinned child itself in that case. Always recheck the full path after apply.
+    if pinned_child_fd is not None:
+        item = dict(item, path=".")
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", __file__, "--probe", json.dumps(item), str(int(shallow))],
+        user=account.pw_uid, group=account.pw_gid,
+        extra_groups=os.getgrouplist(account.pw_name, account.pw_gid),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        timeout=12, env={"LC_ALL": "C"},
+        cwd="/" if pinned_child_fd is None else f"/proc/self/fd/{pinned_child_fd}",
+        pass_fds=() if pinned_child_fd is None else (pinned_child_fd,),
+    )
+    if result.returncode == 2 and shallow:
+        return False
+    if result.returncode:
+        message = {2: "directory still inaccessible", 3: "parent traversal required",
+                   4: "child access required", 5: "preflight exceeded 50000 entries",
+                   6: "plugin tree contains a link"}.get(result.returncode, "directory scan failed")
+        raise ValueError(f"{item['uid']} {item['path']} — {message}")
+    return True
+
+
+def reconcile(account, universe, entries, *, check_only=False):
+    aliases = {entry["path"]: physical_root(entry["path"]) for entry in entries}
+    # Journal real directories so changing releases cannot redirect revocation.
+    entries = [dict(entry, path=aliases[entry["path"]]) for entry in entries]
+    path = STATE / (account.pw_name + ".json")
+    for other in STATE.glob("*.json"):
+        if other == path:
+            continue
+        saved = json.loads(other.read_text())
+        if saved["universe"] == universe or saved["uid"] == account.pw_uid:
+            raise ValueError("Stop the previous guard account before changing Linux users")
+        if any(entry["path"] in saved["records"] for entry in entries):
+            raise ValueError("A different account already manages this directory ACL")
+    old = json.loads(path.read_text()) if path.exists() else {}
+    if old and (old["uid"] != account.pw_uid or old["universe"] != universe):
+        raise ValueError("Guard grants belong to a different account or universe. Stop it first")
+    previous = old.get("records", {})
+    # An interrupted apply can leave either the before or after ACL on disk.
+    for root, record in previous.items():
+        with directory(root) as fd:
+            if identity(fd) != record["identity"] or acl(fd) not in (record["before"], record["after"]):
+                raise ValueError(f"{root} changed. Review the grant journal before redeploying")
+    wanted = {entry["path"]: entry for entry in entries}
+    changes = {}
+    keep = {}
+    for root in sorted(wanted, key=lambda name: name.count("/")):
+        entry = wanted[root]
+        with directory(root) as fd:
+            current = acl(fd)
+            if root in previous and current == previous[root]["after"]:
+                keep[root] = previous[root]
+                continue
+            parent = os.path.dirname(root)
+            if parent in changes:
+                readable = check_as(account, entry, shallow=True, pinned_child_fd=fd)
+            else:
+                readable = check_as(account, entry, shallow=True)
+            if not readable:
+                if os.fstat(fd).st_uid == account.pw_uid:
+                    raise ValueError(f"{root} is owned by the service account")
+                # setfacl may fall back to chmod on unsupported filesystems.
+                try:
+                    os.getxattr(fd, "system.posix_acl_access")
+                except OSError as exc:
+                    if exc.errno != errno.ENODATA:
+                        raise ValueError(f"{root} needs POSIX ACL support") from exc
+                if not os.access("/usr/bin/setfacl", os.X_OK):
+                    raise ValueError("Install the acl package before granting guard access")
+                changes[root] = dict(identity=identity(fd), before=current,
+                                     after=with_read_access(current, account.pw_uid))
+    if check_only:
+        for entry in entries:
+            if not any(entry["path"] == base or entry["path"].startswith(base + "/") for base in changes):
+                check_as(account, entry)
+        return
+    header = dict(uid=account.pw_uid, universe=universe)
+    if changes:
+        save(path, dict(header, records={**previous, **changes}))
+    try:
+        for root, change in changes.items():
+            with directory(root) as fd:
+                if identity(fd) != change["identity"] or acl(fd) != change["before"]:
+                    raise ValueError(f"{root} changed during approval")
+                acl(fd, change["after"])
+                if acl(fd) != change["after"]:
+                    raise ValueError(f"ACL verification failed for {root}")
+        restore({k: v for k, v in previous.items() if k not in wanted})
+        for entry in entries:
+            check_as(account, entry)
+        if any(physical_root(name) != real for name, real in aliases.items()):
+            raise ValueError("Release changed during permission setup")
+        if keep or changes:
+            save(path, dict(header, records={**keep, **changes}))
+        else:
+            path.unlink(missing_ok=True)
+    except Exception:
+        restore(changes)
+        if changes:
+            if previous:
+                save(path, old)
+            else:
+                path.unlink(missing_ok=True)
+        raise
+
+
+def secure_state():
+    for folder in (STATE.parent, STATE):
+        folder.mkdir(mode=0o700, exist_ok=True)
+        info = folder.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid or info.st_mode & 0o022:
+            raise ValueError("Unsafe guard state directory")
+
+
+def main():
+    if sys.argv[1] == "--probe" and os.geteuid() != 0:
+        return probe(json.loads(sys.argv[2]), sys.argv[3] == "1")
+    if sys.argv[1] == "--stop":
+        action, universe = sys.argv[1:]
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", universe) or os.geteuid():
+            raise ValueError("Invalid stop request")
+        if not STATE.exists():
+            return 0
+        secure_state()
+        with directory(str(STATE)) as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for path in STATE.glob("*.json"):
+                record = json.loads(path.read_text())
+                if record["universe"] == universe:
+                    restore(record["records"])
+                    path.unlink()
+        return 0
+    action, user, universe, payload = sys.argv[1:]
+    if (os.geteuid() != 0 or action not in ("--check", "--apply") or
+            not re.fullmatch(r"matrix-[a-z0-9_-]{1,24}", user) or
+            not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", universe)):
+        raise ValueError("Invalid guard provisioning request")
+    entries = json.loads(base64.b64decode(payload, validate=True))
+    validate(entries)
+    account = pwd.getpwnam(user)
+    if not account.pw_uid or account.pw_shell not in ("/sbin/nologin", "/usr/sbin/nologin", "/bin/false"):
+        raise ValueError("A dedicated service account is required")
+    secure_state()
+    with directory(str(STATE)) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reconcile(account, universe, entries, check_only=action == "--check")
+    print(f"[GUARD] {action} completed for {len(entries)} monitoring directories")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as error:
+        print(f"[GUARD][ERROR] {error}", file=sys.stderr)
+        sys.exit(77)

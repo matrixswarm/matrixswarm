@@ -33,6 +33,14 @@ class WordpressPluginGuard(BaseEditor, ServiceRolesMixin):
 
         self.snapshot_root = QLineEdit(cfg.get("snapshot_root", ""))
         self.snapshot_root.setPlaceholderText("Agent static storage or existing legacy baseline")
+        self.use_agent_snapshots = QCheckBox("Use agent storage only (skip legacy baseline lookup)")
+        self.use_agent_snapshots.setChecked(cfg.get("use_agent_snapshots") is True)
+        self.use_agent_snapshots.setToolTip("For a new baseline. Check for existing snapshots first. "
+                                           "Untracked plugins can be quarantined if enforcement is enabled.")
+        self.grant_read = QCheckBox("Request plugin directory read access for the whole swarm account")
+        self.grant_read.setChecked(cfg.get("grant_read") is True)
+        self.grant_read.setToolTip("Railgun can grant read and traversal on this directory only. "
+                                   "Plugin files and subdirectories must already be readable.")
         self.quarantine_service = QCheckBox("Allow Railgun to provision plugin quarantine")
         self.quarantine_service.setChecked(cfg.get("quarantine_service") is True)
         self.quarantine_service.setToolTip(
@@ -59,6 +67,8 @@ class WordpressPluginGuard(BaseEditor, ServiceRolesMixin):
 
         general_layout.addRow("Plugin Directory:", self.plugin_dir)
         general_layout.addRow("Snapshot Root:", self.snapshot_root)
+        general_layout.addRow(self.use_agent_snapshots)
+        general_layout.addRow(self.grant_read)
         general_layout.addRow(self.quarantine_service)
         warning = QLabel("Approve known plugins before enabling automatic quarantine. Both enforcement modes "
                          "can move every untracked plugin. Saved panel settings override these defaults.")
@@ -139,18 +149,23 @@ class WordpressPluginGuard(BaseEditor, ServiceRolesMixin):
     def _save(self):
         roles = [role for role in self._collect_roles() if not role.endswith("@cmd_delete_quarantined_plugin")]
         plugin_dir = self.plugin_dir.text().strip()
-        if self.quarantine_service.isChecked():
+        if self.grant_read.isChecked() or self.quarantine_service.isChecked():
             from matrix_gui.modules.railgun.remote_shell import validate_quarantine_root
             try:
                 plugin_dir = validate_quarantine_root(plugin_dir, kind="plugin")
             except ValueError as exc:
                 QMessageBox.warning(self, "Plugin directory", str(exc))
                 return
+        if self.use_agent_snapshots.isChecked() and self.snapshot_root.text().strip():
+            QMessageBox.warning(self, "Snapshot storage", "Clear Snapshot Root or uncheck agent storage.")
+            return
         self.node.config.pop("quarantine_dir", None)
 
         self.node.config.update({
             "plugin_dir": plugin_dir,
             "snapshot_root": self.snapshot_root.text().strip(),
+            "use_agent_snapshots": self.use_agent_snapshots.isChecked(),
+            "grant_read": self.grant_read.isChecked(),
             "quarantine_service": self.quarantine_service.isChecked(),
             "site_id": self.site_id.text().strip() or "site1",
             "interval": int(self.interval.value()),
