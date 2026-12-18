@@ -197,6 +197,46 @@ def check_as(account, item, shallow=False, *, pinned_child_fd=None):
     return True
 
 
+def original_traversal(record, account):
+    """An old grant may have supplied read access to an already searchable parent."""
+    _, _, owner, group = record["identity"]
+    modes = {}
+    for line in record["before"].splitlines():
+        kind, name, perms = line.split(":")
+        modes[kind, name] = perms
+    if owner == account.pw_uid:
+        return "x" in modes["user", ""]
+    groups = set(os.getgrouplist(account.pw_name, account.pw_gid))
+    matches = [perms for (kind, name), perms in modes.items()
+               if kind == "group" and (int(name) if name else group) in groups]
+    if not matches:
+        return "x" in modes["other", ""]
+    return "x" in modes.get(("mask", ""), "rwx") and any("x" in m for m in matches)
+
+
+def check_revocations(account, entries, previous, wanted):
+    """Check physical paths against the grants that will disappear at shutdown.
+
+    The helper only ever journals a directory when the account lacked r-x.
+    A successful probe using that managed ACL cannot prove replacement access.
+    """
+    for root, record in previous.items():
+        if root in wanted:
+            continue
+        for entry in entries:
+            path = entry["path"]
+            if entry["recursive"] and root.startswith(path + "/"):
+                reason = "recursive watch would lose child access"
+            elif path.startswith(root + "/") and not original_traversal(record, account):
+                reason = "watch would lose parent traversal"
+            else:
+                continue
+            raise ValueError(
+                f"{entry['uid']} {path} — {reason} at {root} when the old grant is removed. "
+                "Review the replacement directory grants before retrying."
+            )
+
+
 def reconcile(account, universe, entries, *, check_only=False):
     aliases = {entry["path"]: physical_root(entry["path"]) for entry in entries}
     # Journal real directories so changing releases cannot redirect revocation.
@@ -220,6 +260,8 @@ def reconcile(account, universe, entries, *, check_only=False):
             if identity(fd) != record["identity"] or acl(fd) not in (record["before"], record["after"]):
                 raise ValueError(f"{root} changed. Review the grant journal before redeploying")
     wanted = {entry["path"]: entry for entry in entries}
+    if check_only:
+        check_revocations(account, entries, previous, wanted)
     changes = {}
     keep = {}
     for root in sorted(wanted, key=lambda name: name.count("/")):
@@ -309,7 +351,7 @@ def main():
                     path.unlink()
         return 0
     action, user, universe, payload = sys.argv[1:]
-    if (os.geteuid() != 0 or action not in ("--check", "--apply") or
+    if (os.geteuid() != 0 or action not in ("--check", "--check-replacement", "--apply") or
             not re.fullmatch(r"matrix-[a-z0-9_-]{1,24}", user) or
             not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", universe)):
         raise ValueError("Invalid guard provisioning request")
@@ -321,7 +363,7 @@ def main():
     secure_state()
     with directory(str(STATE)) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        reconcile(account, universe, entries, check_only=action == "--check")
+        reconcile(account, universe, entries, check_only=action != "--apply")
     print(f"[GUARD] {action} completed for {len(entries)} monitoring directories")
     return 0
 

@@ -2,11 +2,16 @@
 import uuid
 from pathlib import Path
 from PyQt6.QtGui import QIcon
-from PyQt6.QtWidgets import QWidget, QHBoxLayout, QLabel, QPushButton, QMessageBox, QMenu
+from PyQt6.QtWidgets import (
+    QComboBox, QHBoxLayout, QListView, QMenu, QMessageBox, QPushButton, QSizePolicy,
+    QStyle, QStyleOptionComboBox, QStylePainter, QWidget,
+)
 from PyQt6 import QtCore
 
-from PyQt6.QtWidgets import QComboBox
 from matrix_gui.core.event_bus import EventBus
+from matrix_gui.modules.railgun.deployment_cleanup import (
+    deployment_choices, deployment_stamp, deployment_status,
+)
 from matrix_gui.modules.directive.directive_manager_dialog import DirectiveManagerDialog
 from matrix_gui.modules.net.connection_manager_dialog import ConnectionManagerDialog
 from matrix_gui.modules.vault.services.vault_core_singleton import VaultCoreSingleton
@@ -26,6 +31,71 @@ def _set_toolbar_icon(button, name):
     icon_path = Path(__file__).resolve().parents[1] / "resources" / "icons" / "toolbar" / f"{name}.svg"
     button.setIcon(QIcon(str(icon_path)))
     button.setIconSize(QtCore.QSize(16, 16))
+
+
+class DeploymentSelector(QComboBox):
+    """Keep the ID and outcome visible when the full timestamp won't fit."""
+
+    pending_role = QtCore.Qt.ItemDataRole.UserRole + 1
+    compact_role = QtCore.Qt.ItemDataRole.UserRole + 2
+
+    def __init__(self):
+        super().__init__()
+        self.setAccessibleName("Deployment")
+        # Set list mode before Qt creates the popup and reserves menu scroll margins.
+        self.setStyleSheet("QComboBox { combobox-popup: 0; }")
+        self.setView(QListView())
+        self.setPlaceholderText("Choose a deployment")
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.setMaximumWidth(420)
+        self.currentIndexChanged.connect(self.update_tooltip)
+
+    def sizeHint(self):
+        size = super().sizeHint()
+        size.setWidth(self.maximumWidth())
+        return size
+
+    def update_tooltip(self):
+        self.setToolTip(self.currentData(QtCore.Qt.ItemDataRole.ToolTipRole) or "Choose a deployment")
+
+    def showPopup(self):
+        available = self.screen().availableGeometry().width()
+        self.view().setMinimumWidth(min(self.view().sizeHintForColumn(0) + 32, available))
+        super().showPopup()
+
+    def display_text(self, width):
+        """Shorten the closed field only. Keep the popup and currentData intact."""
+        metrics = self.fontMetrics()
+        full = self.currentText()
+        compact = self.currentData(self.compact_role)
+        if not compact or metrics.horizontalAdvance(full) <= width:
+            return full
+        status, label = compact
+        short_id = str(self.currentData())[:6]
+        if self.currentData(self.pending_role):
+            variants = (f"{status} · {label} · {short_id}", f"{status} · {short_id}")
+            fallback = "Failed" if status.startswith("Failed") else "Unconfirmed"
+        else:
+            variants = (f"{label} · {short_id} · {status}", f"{label} · {short_id}")
+            fallback = label
+        for text in variants:
+            if metrics.horizontalAdvance(text) <= width:
+                return text
+        return metrics.elidedText(f"{fallback} · {short_id}", QtCore.Qt.TextElideMode.ElideMiddle, width)
+
+    def paintEvent(self, event):
+        if self.currentIndex() < 0:
+            return super().paintEvent(event)
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        width = self.style().subControlRect(
+            QStyle.ComplexControl.CC_ComboBox, option, QStyle.SubControl.SC_ComboBoxEditField, self
+        ).width() - 6
+        option.currentText = self.display_text(width)
+        painter = QStylePainter(self)
+        painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, option)
+        painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, option)
 
 
 class PhoenixControlPanel(QWidget):
@@ -49,13 +119,13 @@ class PhoenixControlPanel(QWidget):
         super().__init__(parent)
 
         try:
+            self.setObjectName("PhoenixControlPanel")
             self.layout = QHBoxLayout(self)
-            self.layout.setContentsMargins(4, 4, 4, 4)
-            self.layout.setSpacing(8)
+            self.layout.setContentsMargins(6, 6, 6, 6)
+            self.layout.setSpacing(4)
 
             # === Primary Controls ===
-            self.layout.addWidget(QLabel("Deployment:"))
-            self.deployment_selector = QComboBox()
+            self.deployment_selector = DeploymentSelector()
             self.layout.addWidget(self.deployment_selector)
 
             self.connect_btn = QPushButton("Connect")
@@ -63,10 +133,12 @@ class PhoenixControlPanel(QWidget):
             self.connect_btn.setObjectName("connect")
             self.connect_btn.clicked.connect(self.launch_deployment_dialog)
             self.layout.addWidget(self.connect_btn)
+            self.layout.addStretch()
 
             self.conn_btn = QPushButton("Registry")
             _set_toolbar_icon(self.conn_btn, "registry")
             self.conn_btn.setObjectName("connMgr")
+            self.conn_btn.setToolTip("Manage registered SSH connections.")
             self.conn_btn.clicked.connect(self.launch_registry_manager)
             self.layout.addWidget(self.conn_btn)
 
@@ -92,6 +164,7 @@ class PhoenixControlPanel(QWidget):
 
             #railgun build
             self.build_railgun_menu()
+            self.layout.addStretch()
 
             self.vault_btn = QPushButton("Vault")
             _set_toolbar_icon(self.vault_btn, "vault")
@@ -118,9 +191,6 @@ class PhoenixControlPanel(QWidget):
 
             #keep the registry dialog alive
             self._registry_dialog = None
-
-            # Stretch at end to push controls left
-            self.layout.addStretch()
 
             # Wire events
             EventBus.on("vault.unlocked", self.on_vault_unlocked)
@@ -225,38 +295,33 @@ class PhoenixControlPanel(QWidget):
             selected_id = self.deployment_selector.currentData()
             previous_ids = {self.deployment_selector.itemData(i)
                             for i in range(self.deployment_selector.count())}
+            pending_role = DeploymentSelector.pending_role
+            previous_pending = {self.deployment_selector.itemData(i)
+                                for i in range(self.deployment_selector.count())
+                                if self.deployment_selector.itemData(i, pending_role)}
             self.deployment_selector.clear()
 
-            # A universe may be deployed repeatedly under the same friendly
-            # label.  Each deployment owns a fresh TLS/signing bundle, so an
-            # older record is not interchangeable with the currently running
-            # one.  Put the newest record first and make otherwise-identical
-            # labels visibly distinct.
-            choices = [
-                (dep_id, meta)
-                for dep_id, meta in deployments.items()
-                if isinstance(meta, dict)
-            ]
-            choices.sort(
-                key=lambda item: (not item[1].get("railgun_pending"),
-                                  str(item[1].get("deployed_at") or "")),
-                reverse=True,
-            )
-
+            # Every attempt has different credentials, even for identical labels.
+            choices = deployment_choices(deployments)
             for dep_id, meta in choices:
                 label = str(meta.get("label") or dep_id)
                 deployed_at = str(meta.get("deployed_at") or "").strip()
-                stamp = deployed_at.replace("T", " ")[:16] if deployed_at else "unknown time"
-                display = f"{label} · {stamp} · {str(dep_id)[:6]}"
+                display = f"{label} · {deployment_stamp(meta)} · {str(dep_id)[:6]}"
+                status = deployment_status(meta)
                 if meta.get("railgun_pending"):
-                    display += " · Boot unconfirmed"
+                    display = f"{status} · {display}"
+                else:
+                    display += f" · {status}"
                 self.deployment_selector.addItem(display, dep_id)
                 index = self.deployment_selector.count() - 1
+                self.deployment_selector.setItemData(index, bool(meta.get("railgun_pending")), pending_role)
+                compact = (status, label)
+                self.deployment_selector.setItemData(index, compact, DeploymentSelector.compact_role)
                 self.deployment_selector.setItemData(
                     index,
                     (
                         f"Deployment ID: {dep_id}\n"
-                        f"Deployed: {deployed_at or 'unknown'}\n"
+                        f"{status} · {deployed_at or 'unknown'}\n"
                         "Connect must match the certificate bundle currently "
                         "running on MatrixOS."
                     ),
@@ -265,11 +330,13 @@ class PhoenixControlPanel(QWidget):
 
             if choices:
                 current_ids = {dep_id for dep_id, _ in choices}
-                if selected_id in current_ids and not (current_ids - previous_ids):
+                promoted = choices[0][0] in previous_pending and not choices[0][1].get("railgun_pending")
+                if selected_id in current_ids and not (current_ids - previous_ids) and not promoted:
                     self.deployment_selector.setCurrentIndex(
                         self.deployment_selector.findData(selected_id))
                 else:
                     self.deployment_selector.setCurrentIndex(0)
+            self.deployment_selector.update_tooltip()
 
         except Exception as e:
             emit_gui_exception_log("PhoenixControlPanel.refresh_deployments", e)

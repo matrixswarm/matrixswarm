@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -9,9 +11,12 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PyQt6.QtCore import Qt, QSize, QEvent
-from PyQt6.QtGui import QFont
+from PyQt6.QtCore import Qt, QSize
+from PyQt6.QtGui import QFont, QIcon
 from matrix_gui.core.emit_gui_exception_log import emit_gui_exception_log
+
+
+ICONS = Path(__file__).resolve().parents[2] / "resources" / "icons"
 
 
 class PanelButton:
@@ -37,23 +42,23 @@ class ControlBar(QWidget):
             self.icon_size = QSize(16, 16)
             self._selected_uid = None
             self._selected_label = "Select an agent"
+            self._selected_status = None
             self.setObjectName("PhoenixControlDeck")
             self.setFont(QFont("Segoe UI", 9))
 
             self.setStyleSheet(
                 """
                 QWidget#PhoenixControlDeck {
-                    background: #0d0f13;
-                    border: 1px solid #20242c;
-                    border-radius: 7px;
+                    background: #0d0d0f;
+                    border: none;
                 }
                 QLabel#ControlTargetBadge {
-                    color: #b8fff1;
-                    background: #18242b;
-                    border: 1px solid #286c6d;
+                    color: #79e9d3;
+                    background: #112825;
+                    border: 1px solid #205449;
                     border-radius: 5px;
                     margin: 0;
-                    padding: 6px 8px;
+                    padding: 4px 8px;
                 }
                 QLabel#ControlContextLabel {
                     color: #9099aa;
@@ -61,14 +66,29 @@ class ControlBar(QWidget):
                     font-family: "Segoe UI Semibold";
                     padding: 3px 7px;
                 }
+                QToolButton#ControlDeckButton, QMenu {
+                    font-family: "Segoe UI", "Noto Sans", sans-serif;
+                    font-size: 11pt;
+                }
                 QToolButton#ControlDeckButton {
                     color: #e3e7ee;
                     background: transparent;
                     border: 1px solid transparent;
                     border-radius: 5px;
-                    padding: 6px 8px;
+                    padding: 4px 8px;
                 }
-                QToolButton#ControlDeckButton:hover {
+                QToolButton#ControlDeckButton[actionMenu="true"] {
+                    padding-right: 22px;
+                    background: #17191c;
+                    border-color: #30343b;
+                }
+                QToolButton#ControlDeckButton::menu-indicator {
+                    subcontrol-origin: padding;
+                    subcontrol-position: center right;
+                    right: 6px;
+                    image: url("DROPDOWN_ICON");
+                }
+                QToolButton#ControlDeckButton:hover, QToolButton#ControlDeckButton:focus {
                     color: #b8fff1;
                     background: #18242b;
                     border-color: #286c6d;
@@ -88,7 +108,7 @@ class ControlBar(QWidget):
                     color: #2a303b;
                     background: #2a303b;
                     max-width: 1px;
-                    margin: 5px 4px;
+                    margin: 4px 0; border: none; padding: 0;
                 }
                 QMenu {
                     color: #e3e7ee;
@@ -96,19 +116,19 @@ class ControlBar(QWidget):
                     border: 1px solid #353c49;
                     padding: 4px;
                 }
+                QMenu::separator { height: 1px; background: #353c49; margin: 4px; }
                 QMenu::item { padding: 7px 24px 7px 12px; }
                 QMenu::item:selected { background: #253941; color: #b8fff1; }
-                """
+                """.replace("DROPDOWN_ICON", (ICONS / "drop_down.svg").as_posix())
             )
 
             self.layout = QVBoxLayout(self)
-            self.layout.setContentsMargins(5, 4, 5, 3)
+            self.layout.setContentsMargins(5, 4, 5, 2)
             self.layout.setSpacing(2)
 
             self.top_row = QHBoxLayout()
             self.top_row.setContentsMargins(1, 0, 1, 0)
             self.top_row.setSpacing(2)
-            self.top_row.setAlignment(Qt.AlignmentFlag.AlignLeft)
             self.layout.addLayout(self.top_row)
 
             self.secondary_row = QHBoxLayout()
@@ -123,7 +143,6 @@ class ControlBar(QWidget):
             self.secondary_row.addWidget(self.context_label)
             self._secondary_visible = False
 
-            self.default_buttons = []
             self._build_default_buttons()
             self.hide_secondary_row()
 
@@ -137,12 +156,6 @@ class ControlBar(QWidget):
     # -----------------------------------
     # Button + layout helpers
     # -----------------------------------
-    def eventFilter(self, watched, event):
-        if watched is getattr(self, "restart_btn", None) and event.type() == QEvent.Type.Resize:
-            # A display label must not stretch to the tallest control in the row.
-            self.target_badge.setFixedHeight(event.size().height())
-        return super().eventFilter(watched, event)
-
     def _make_button(self, icon, text, handler, tooltip=None, checkable=False):
         try:
             btn = QToolButton()
@@ -151,7 +164,7 @@ class ControlBar(QWidget):
             btn.setIconSize(self.icon_size)
             btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             btn.setAutoRaise(True)
-            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             btn.setCheckable(checkable)
             btn.setText(f"{icon}  {text}".strip() if icon else text)
             btn.setToolTip(tooltip or text)
@@ -181,8 +194,10 @@ class ControlBar(QWidget):
         divider.setObjectName("ControlDeckDivider")
         divider.setFrameShape(QFrame.Shape.VLine)
         divider.setFrameShadow(QFrame.Shadow.Plain)
-        divider.setFixedHeight(24)
+        divider.setFixedSize(1, 24)
+        self.top_row.addSpacing(6)
         self.top_row.addWidget(divider)
+        self.top_row.addSpacing(6)
 
     def _clear_layout(self, layout):
         while layout.count():
@@ -240,16 +255,21 @@ class ControlBar(QWidget):
 
             self._selected_uid = uid
             self._selected_label = str(label)
-            badge_text = f"TARGET- {self._selected_label}"
-            if status:
-                badge_text += f"  ·  {str(status).upper()}"
-            self.target_badge.setText(badge_text)
-            self.target_badge.setToolTip(
-                f"Selected agent: {self._selected_label}"
-                + (f"\nUniversal ID: {uid}" if uid else "")
-            )
+            self._selected_status = status
+            self._update_target_badge()
         except Exception as e:
             emit_gui_exception_log("control_bar.set_selected_agent", e)
+
+    def _update_target_badge(self):
+        text = self._selected_label
+        if self._selected_status:
+            text += f"  ·  {str(self._selected_status).upper()}"
+        self.target_badge.setText(self.target_badge.fontMetrics().elidedText(
+            text, Qt.TextElideMode.ElideMiddle, self.target_badge.maximumWidth() - 22
+        ))
+        self.target_badge.setToolTip(
+            f"Selected agent: {text}" + (f"\nUniversal ID: {self._selected_uid}" if self._selected_uid else "")
+        )
 
     def refresh_toggle_states(self):
         """Synchronize view toggles after a panel changes outside the deck."""
@@ -317,95 +337,66 @@ class ControlBar(QWidget):
     # -----------------------------------
     # Build primary command deck
     # -----------------------------------
+    def _action_menu(self, title, operations, destructive, handler):
+        button = self._make_button("", title, None)
+        button.setProperty("actionMenu", True)
+        menu = QMenu(button)
+        for label, callback in operations:
+            menu.addAction(label).triggered.connect(lambda _checked=False, fn=callback: fn())
+        menu.addSeparator()
+        menu.addAction(destructive).triggered.connect(lambda _checked=False: handler())
+        button.setMenu(menu)
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.top_row.addWidget(button)
+        return button
+
     def _build_default_buttons(self):
-        try:
-            self.target_badge = QLabel("TARGET- Select an agent")
-            self.target_badge.setObjectName("ControlTargetBadge")
-            self.target_badge.setFont(self.font())
-            self.target_badge.setMaximumWidth(320)
-            self.target_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-            self.top_row.addWidget(self.target_badge)
-            self.top_row.addSpacing(6)
+        session = self.session_window
+        self.target_badge = QLabel(self._selected_label)
+        self.target_badge.setObjectName("ControlTargetBadge")
+        self.target_badge.setTextFormat(Qt.TextFormat.PlainText)
+        self.target_badge.setAccessibleName("Selected agent")
+        self.target_badge.setMaximumWidth(280)
+        self.target_badge.ensurePolished()
+        self._update_target_badge()
+        self.target_badge.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.top_row.addWidget(self.target_badge)
+        self._add_divider()
 
-            self.restart_btn = self._make_button(
-                "↻", "Restart",
-                lambda: self._run_for_selected_agent(self.session_window._launch_restart_agent),
-                "Restart the selected agent, or choose one in the dialog.",
-            )
-            self.replace_btn = self._make_button(
-                "⇄", "Replace Source", self.session_window._launch_replace_agent_source,
-                "Replace an agent source package.",
-            )
-            self.hotswap_btn = self._make_button(
-                "⇋", "Hotswap",
-                lambda: self._run_for_selected_agent(self.session_window._launch_hotswap_agent_modal),
-                "Swap the selected agent without leaving the session.",
-            )
-            self.default_buttons = [self.restart_btn, self.replace_btn, self.hotswap_btn]
-            for button in self.default_buttons:
-                self.top_row.addWidget(button)
+        self.threads_btn = self._make_toggle_button(
+            "", "Inspector", lambda: session.detail_panel.inspector_group.isVisible(),
+            session.toggle_threads_panel, "Show or hide the selected agent inspector.",
+        )
+        self.config_btn = self._make_toggle_button(
+            "", "Config", lambda: session.detail_panel.config_group.isVisible(),
+            session.toggle_config_panel, "Show or hide agent configuration details.",
+        )
+        self.logs_btn = self._make_toggle_button(
+            "", "Pause Logs", lambda: session.log_paused,
+            session._toggle_log_pause, "Pause or resume the live log stream.",
+        )
+        for button, icon in ((self.threads_btn, "inspect"), (self.config_btn, "config"),
+                             (self.logs_btn, "pause")):
+            button.setIcon(QIcon(str(ICONS / "toolbar" / f"{icon}.svg")))
+            self.top_row.addWidget(button)
 
-            self.restart_btn.ensurePolished()
-            self.target_badge.setFixedHeight(self.restart_btn.sizeHint().height())
-            self.restart_btn.installEventFilter(self)
-
-            self._add_divider()
-            self.routes_btn = self._make_button(
-                "⇌", "Routes", self.session_window._launch_multiplexer,
-                "Inspect or change the live ingress and egress routes.",
-            )
-            self.reload_btn = self._make_button(
-                "↺", "Reload…", self.session_window._launch_matrix_reboot,
-                "Open the swarm redeploy dialog.",
-            )
-            self.top_row.addWidget(self.routes_btn)
-            self.top_row.addWidget(self.reload_btn)
-
-            self._add_divider()
-            self.threads_btn = self._make_toggle_button(
-                "≡", "Inspector",
-                lambda: self.session_window.detail_panel.inspector_group.isVisible(),
-                self.session_window.toggle_threads_panel,
-                "Show or hide the selected agent inspector.",
-            )
-            self.config_btn = self._make_toggle_button(
-                "⚙", "Config",
-                lambda: self.session_window.detail_panel.config_group.isVisible(),
-                self.session_window.toggle_config_panel,
-                "Show or hide agent configuration details.",
-            )
-            self.logs_btn = self._make_toggle_button(
-                "Ⅱ", "Pause Logs",
-                lambda: self.session_window.log_paused,
-                self.session_window._toggle_log_pause,
-                "Pause or resume the live log stream.",
-            )
-            self.top_row.addWidget(self.threads_btn)
-            self.top_row.addWidget(self.config_btn)
-            self.top_row.addWidget(self.logs_btn)
-
-            self.top_row.addStretch(1)
-            self.more_btn = self._make_button("⋯", "More", None, "Additional session actions.")
-            menu = QMenu(self.more_btn)
-            delete_action = menu.addAction("Delete selected agent…")
-            delete_action.setToolTip("Permanently delete the selected agent.")
-            delete_action.triggered.connect(
-                lambda _checked=False: self._run_for_selected_agent(self.session_window._launch_delete_agent)
-            )
-            menu.addSeparator()
-            teardown_action = menu.addAction("Destroy remote universe…")
-            teardown_action.setToolTip(
-                "Stop the active remote universe and optionally remove its "
-                "directive, key, runtime, and static data."
-            )
-            teardown_action.triggered.connect(
-                lambda _checked=False: self.session_window._launch_universe_teardown()
-            )
-            self.more_btn.setMenu(menu)
-            self.more_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-            self.top_row.addWidget(self.more_btn)
-        except Exception as e:
-            emit_gui_exception_log("control_bar._build_default_buttons", e)
+        self.top_row.addStretch(1)
+        self.agent_actions_btn = self._action_menu(
+            "Agent actions", [
+                ("Restart…", lambda: self._run_for_selected_agent(session._launch_restart_agent)),
+                ("Hotswap…", lambda: self._run_for_selected_agent(session._launch_hotswap_agent_modal)),
+                ("Replace Source on server…", session._launch_replace_agent_source),
+            ],
+            "Delete selected agent…", lambda: self._run_for_selected_agent(session._launch_delete_agent),
+        )
+        self.top_row.addSpacing(4)
+        self.swarm_actions_btn = self._action_menu(
+            "Swarm actions", [
+                ("Routes…", session._launch_multiplexer),
+                ("Reload…", session._launch_matrix_reboot),
+            ],
+            "Destroy remote universe…", lambda: session._launch_universe_teardown(),
+        )
 
     def add_prefix_button(self, icon="‹", text="Cockpit", handler=None):
         if not handler:

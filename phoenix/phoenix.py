@@ -1197,8 +1197,9 @@ def load_theme(app):
     theme = root / "matrix_gui" / "theme"
     app.setStyleSheet((theme / "icons.qss").read_text(encoding="utf-8"))
     style = (theme / "hive_theme.qss").read_text(encoding="utf-8")
-    icon = (root / "matrix_gui" / "resources" / "icons" / "drop_down.svg").as_posix()
-    style = style.replace("url(matrix_gui/resources/icons/drop_down.svg)", f'url("{icon}")')
+    for asset in ("drop_down.svg", "toolbar/close.svg"):
+        icon = (root / "matrix_gui" / "resources" / "icons" / asset).as_posix()
+        style = style.replace(f"url(matrix_gui/resources/icons/{asset})", f'url("{icon}")')
     app.setStyleSheet(style)
 
 if __name__ == '__main__':

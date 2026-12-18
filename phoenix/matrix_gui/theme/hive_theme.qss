@@ -147,11 +147,6 @@ QTreeView::item:selected, QListView::item:selected {
     background: #0ae8b5;
     color: #0b0b0b;
 }
-/* Top control bar accent line */
-#PhoenixControlPanel {
-    border-bottom: 1px solid #0ae8b5;
-}
-
 /* Swarm feed header text */
 QGroupBox::title {
     color: #0ae8b5;
@@ -208,8 +203,93 @@ QTabBar::tab:first {
     color: #0ae8b5;
     font-weight: bold;
 }
-#PhoenixControlPanel {
-    border-bottom: 1px solid #0ae8b5;
+/* Main cockpit only. Leave the workspace and dialog toolbars independent. */
+#PhoenixControlPanel > QPushButton, #PhoenixControlPanel > QComboBox,
+#PhoenixSessionTabs > QTabBar::tab {
+    font-family: "Segoe UI", "Noto Sans", sans-serif;
+    font-size: 11pt;
+}
+#PhoenixControlPanel > QPushButton {
+    border: 1px solid transparent;
+    border-radius: 5px;
+    background: transparent;
+    padding: 5px 7px;
+    color: #dbe0e6;
+}
+#PhoenixControlPanel > QPushButton:hover, #PhoenixControlPanel > QPushButton:focus {
+    background: #1c2026;
+    border-color: #39414b;
+}
+#PhoenixControlPanel > QPushButton:disabled { color: #737b86; }
+#PhoenixControlPanel > QPushButton#connect {
+    color: #a2ffeb;
+    background: #113932;
+    border-color: #18705f;
+    padding: 5px 12px;
+}
+#PhoenixControlPanel > QPushButton#connect:hover,
+#PhoenixControlPanel > QPushButton#connect:focus {
+    background: #155245;
+    border-color: #0ae8b5;
+}
+#PhoenixControlPanel > QPushButton#railgun { padding-right: 18px; }
+#PhoenixControlPanel > QPushButton#railgun::menu-indicator {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    right: 5px;
+    image: url(matrix_gui/resources/icons/drop_down.svg);
+}
+#PhoenixControlPanel > QComboBox {
+    background: #16181b;
+    border: 1px solid #343942;
+    padding: 5px 7px;
+    min-width: 135px;
+}
+#PhoenixControlPanel QComboBox QAbstractItemView {
+    padding: 0;
+    margin: 0;
+    background: #16181b;
+    border: 1px solid #343942;
+    selection-background-color: #173b36;
+    selection-color: #a2ffeb;
+}
+#PhoenixControlPanel QComboBox QAbstractItemView::item { padding: 5px 10px; border: none; }
+#PhoenixControlPanel QComboBox QAbstractItemView::item:selected { background: #173b36; color: #a2ffeb; }
+#PhoenixControlPanel > QComboBox:hover, #PhoenixControlPanel > QComboBox:focus {
+    border-color: #298c7b;
+}
+#PhoenixSessionTabs > QTabBar::tab {
+    color: #a2acb8;
+    background: #0d0d0f;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    margin: 0 2px;
+    padding: 3px 12px;
+    font-weight: 500;
+}
+#PhoenixSessionTabs > QTabBar::tab:hover { background: #181c21; color: #e3e7ee; }
+#PhoenixSessionTabs > QTabBar::tab:selected {
+    background: #102421;
+    border-bottom: 2px solid #0ae8b5;
+    color: #61f1d7;
+}
+#PhoenixSessionTabs > QTabBar::close-button {
+    image: url(matrix_gui/resources/icons/toolbar/close.svg);
+    width: 14px;
+    height: 14px;
+}
+#PhoenixSessionTabs > QTabBar::close-button:hover {
+    background: #374448;
+    border-radius: 3px;
+}
+#PhoenixSessionTabs::pane { border-top: 1px solid #262a2f; }
+QToolBar#PhoenixSessionControls { padding: 0; border: none; margin: 0; }
+QToolTip {
+    background-color: #20272e;
+    color: #edf4fc;
+    border: 1px solid #44515e;
+    padding: 5px;
 }
 
 QTextEdit, QPlainTextEdit {

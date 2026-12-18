@@ -3,6 +3,28 @@ from copy import deepcopy
 import ipaddress
 
 
+def deployment_status(record):
+    """Describe the original launch receipt, never infer live swarm health."""
+    code = record.get("railgun_exit_code")
+    if record.get("railgun_pending"):
+        if type(code) is int and 0 < code <= 255:
+            return f"Failed (exit {code})"
+        return "Boot unconfirmed"
+    return "Boot confirmed" if type(code) is int and code == 0 else "Saved"
+
+
+def deployment_choices(records):
+    choices = [(key, record) for key, record in records.items() if isinstance(record, dict)]
+    return sorted(choices, key=lambda item: (
+        not item[1].get("railgun_pending"), str(item[1].get("deployed_at") or "")
+    ), reverse=True)
+
+
+def deployment_stamp(record):
+    stamp = str(record.get("deployed_at") or "").strip()
+    return stamp.replace("T", " ")[:16] if stamp else "unknown time"
+
+
 def target(record):
     identity = record.get("railgun_target_identity") or {}
     try:
@@ -14,7 +36,8 @@ def target(record):
 def prepare_cleanup(vault, deployment_id, enabled):
     records = vault.data.get("deployments", {})
     current = deepcopy(records[deployment_id])
-    current.pop("railgun_pending", None)
+    if current.pop("railgun_pending", None):
+        current["railgun_exit_code"] = 0
     candidates = {key: deepcopy(record) for key, record in records.items()
                   if enabled and key != deployment_id and isinstance(record, dict)
                   and not record.get("railgun_pending")
@@ -49,8 +72,11 @@ def track_attempt(vault, deployment_id, record):
     """Resolve a staged attempt without changing other deployment records."""
     expected = deepcopy(record)
 
-    def finish(*, confirmed):
+    def finish(*, confirmed, failure_code=None):
         from matrix_gui.modules.vault.services.vault_core_singleton import VaultCoreSingleton
+        if failure_code is not None and (
+                confirmed or type(failure_code) is not int or not 1 <= failure_code <= 255):
+            raise ValueError("Invalid Railgun failure receipt")
         if VaultCoreSingleton.get() is not vault:
             raise RuntimeError("Original vault is no longer active")
 
@@ -59,6 +85,10 @@ def track_attempt(vault, deployment_id, record):
                 raise RuntimeError("Deployment record changed during launch")
             if confirmed:
                 records[deployment_id].pop("railgun_pending")
+                records[deployment_id]["railgun_exit_code"] = 0
+            elif failure_code is not None:
+                # Keep the recovery material out of successful-boot cleanup.
+                records[deployment_id]["railgun_exit_code"] = failure_code
             else:
                 del records[deployment_id]
             return records

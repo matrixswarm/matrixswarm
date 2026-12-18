@@ -4,12 +4,16 @@ import json
 import hashlib
 import uuid
 from PyQt6 import QtWidgets
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QFileDialog, QMessageBox, QDialog, QPushButton,QWidget
 )
 from pathlib import Path
 from runpy import run_path
 from matrix_gui.core.event_bus import EventBus
+from matrix_gui.modules.railgun.deployment_cleanup import (
+    deployment_choices, deployment_stamp, deployment_status,
+)
 from matrix_gui.core.emit_gui_exception_log import emit_gui_exception_log
 from matrix_gui.core.startup_policy import secret_viewing_enabled
 from PyQt6.QtWidgets import QInputDialog, QListWidget, QPushButton, QTextEdit, QLabel, QSplitter
@@ -148,7 +152,9 @@ class DirectiveManagerDialog(QDialog):
                 QMessageBox.warning(self, "No Selection", "Select a deployed directive first.")
                 return
 
-            dep_id = item.text().split(" :: ")[0].strip()
+            dep_id = item.data(Qt.ItemDataRole.UserRole)
+            if not dep_id:
+                return
             vcs = VaultCoreSingleton.get()
             dep_store = vcs.get_store("deployments")
 
@@ -219,7 +225,9 @@ class DirectiveManagerDialog(QDialog):
                 QMessageBox.warning(self, "No Selection", "Select a deployed directive to delete.")
                 return
 
-            dep_id = item.text().split(" :: ")[0].strip()
+            dep_id = item.data(Qt.ItemDataRole.UserRole)
+            if not dep_id:
+                return
 
             vcs = VaultCoreSingleton.get()
             dep_store = vcs.get_store("deployments")
@@ -229,9 +237,14 @@ class DirectiveManagerDialog(QDialog):
                 QMessageBox.warning(self, "Not Found", f"Deployment '{dep_id}' not found in vault.")
                 return
 
-            resp = QMessageBox.question(self, "Delete Deployment",
-                                        f"Are you sure you want to delete {dep_id}?",
-                                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            record = deps[dep_id]
+            resp = QMessageBox.question(
+                self, "Delete Deployment",
+                f"Delete {dep_id} · {deployment_stamp(record)} · {deployment_status(record)}?\n"
+                "This removes the local connection credentials. It does not stop the swarm.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
             if resp != QMessageBox.StandardButton.Yes:
                 return
 
@@ -258,48 +271,26 @@ class DirectiveManagerDialog(QDialog):
             dep_store = vcs.get_store("deployments")
             deployments = dep_store.get_data() or {}
 
-            if not deployments:
-                self.deployed_list_widget.addItem("(no deployments found)")
+            choices = deployment_choices(deployments)
+            if not choices:
+                item = QtWidgets.QListWidgetItem("(no deployments found)")
+                item.setFlags(Qt.ItemFlag.NoItemFlags)
+                self.deployed_list_widget.addItem(item)
                 return
 
-            for dep_id, dep_val in deployments.items():
-                if not isinstance(dep_val, dict):
-                    continue
-                label = dep_val.get("label", dep_id)
-                self.deployed_list_widget.addItem(f"{dep_id} :: {label}")
-
+            for dep_id, record in choices:
+                label = record.get("label") or dep_id
+                item = QtWidgets.QListWidgetItem(
+                    f"{deployment_status(record)} · {label}\n{dep_id[:6]} · {deployment_stamp(record)}"
+                )
+                item.setData(Qt.ItemDataRole.UserRole, dep_id)
+                item.setToolTip(f"Deployment ID: {dep_id}\n{deployment_status(record)}")
+                self.deployed_list_widget.addItem(item)
         except Exception as e:
             emit_gui_exception_log("DirectiveManagerDialog._populate_deployed", e)
 
     def refresh_lists(self):
-
-        try:
-            #self.saved_list_widget.clear()
-
-            vcs = VaultCoreSingleton.get()
-            dir_store = vcs.get_store("directives")
-
-            directives =  dir_store.get_data()
-
-
-            for key, val in  directives.items():
-                if not isinstance(val, dict):
-                    continue
-                #self.saved_list_widget.addItem(f"{key} :: {val.get('label', key)}")
-
-            self.deployed_list_widget.clear()
-            vcs = VaultCoreSingleton.get()
-            dep_store = vcs.get_store("deployments")
-
-            deployments = dep_store.get_data()
-            for key, val in deployments.items():
-                if not isinstance(val, dict):
-                    continue
-                self.deployed_list_widget.addItem(f"{key} :: {val.get('label', key)}")
-        except Exception as e:
-            emit_gui_exception_log("PhoenixControlPanel.refresh_lists", e)
-
-
+        self._populate_deployed()
 
     def _open_swarm_workspace(self):
         try:

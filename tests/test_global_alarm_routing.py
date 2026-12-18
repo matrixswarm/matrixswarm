@@ -76,5 +76,13 @@ class RoutingTests(unittest.TestCase):
             vault.data["deployments"]["newer"] = {"label": "newer", "deployed_at": "2026-03-01"}
             EventBus.emit("vault.core.update")
             self.assertEqual(panel.deployment_selector.currentData(), "newer")
+            attempt = dict(label="newer", deployed_at="2026-03-02", railgun_pending=True)
+            vault.data["deployments"]["attempt"] = attempt
+            EventBus.emit("vault.core.update")
+            self.assertEqual(panel.deployment_selector.currentData(), "newer")
+            attempt.pop("railgun_pending")
+            attempt["railgun_exit_code"] = 0
+            EventBus.emit("vault.core.update")
+            self.assertEqual(panel.deployment_selector.currentData(), "attempt")
 
 if __name__ == "__main__": unittest.main()

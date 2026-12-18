@@ -72,7 +72,7 @@ class GuardPlanTests(unittest.TestCase):
         with patch.object(shell, "_root_shell", side_effect=lambda script: script):
             cmd = shell.build_remote_matrixd_command(action="restart", universe="fixture",
                 linux_user="matrix-fixture", runtime_capabilities=caps)
-        self.assertLess(cmd.index("matrix-guard-access --check"), cmd.index("matrixd kill"))
+        self.assertLess(cmd.index("matrix-guard-access --check-replacement"), cmd.index("matrixd kill"))
         self.assertIn("trap 'guard_cleanup' EXIT", cmd)
         self.assertLess(cmd.index("matrixd boot"), cmd.index("trap - EXIT"))
         self.assertNotIn("NOPASSWD: /matrix/.venv/bin/python3 -I -B /matrix/scripts/matrix-guard-access", cmd)
@@ -130,6 +130,47 @@ class GuardACLTests(unittest.TestCase):
         self.apply([])
         self.assertEqual(self.acl(self.first), before)
         self.assertFalse(list(self.helper.STATE.iterdir()))
+
+    def test_recursive_replacement_cannot_borrow_old_child_grant(self):
+        parent = dict(self.entries[0], recursive=True)
+        child = dict(parent, path=self.first + "/child", recursive=False)
+        Path(child["path"]).mkdir(mode=0o700)
+        self.apply([child])
+        journal = next(self.helper.STATE.glob("*.json"))
+        before = journal.read_bytes(), self.acl(child["path"])
+        # The current swarm can read everything until its grants are revoked.
+        self.helper.check_as = lambda *args, **kwargs: True
+
+        def check(entries):
+            self.helper.reconcile(self.account, "fixture", entries, check_only=True)
+
+        with self.assertRaisesRegex(ValueError, "lose child access.*child"):
+            check([parent])
+        check([dict(parent, recursive=False)])
+        check([parent, child])
+        sibling = self.first + "-other"
+        Path(sibling).mkdir()
+        check([dict(parent, path=sibling)])
+        self.assertEqual(before, (journal.read_bytes(), self.acl(child["path"])))
+        self.apply([parent, child])
+        self.apply([])
+        self.assertNotIn("user:60001:", self.acl(child["path"]))
+
+    def test_replacement_needs_original_parent_traversal_only(self):
+        child = dict(self.entries[0], path=self.first + "/child")
+        Path(child["path"]).mkdir()
+        for mode in (0o700, 0o701):
+            os.chmod(self.first, mode)
+            self.apply(self.entries[:1])
+            with patch.object(self.helper, "check_as", return_value=True):
+                def preflight():
+                    self.helper.reconcile(self.account, "fixture", [child], check_only=True)
+                if mode == 0o700:
+                    with self.assertRaisesRegex(ValueError, "lose parent traversal"):
+                        preflight()
+                else:
+                    preflight()
+            self.apply([])
 
     def test_check_only_probes_existing_grant_and_retains_it(self):
         self.apply(self.entries)
