@@ -968,7 +968,10 @@ def build_remote_matrixd_command(
         "provision_isolated_account \"$SWARM_USER\"",
         "SWARM_GROUP=$SWARM_USER",
         *_lifecycle_provision_lines(),
-        *([_guard_command("--check", reads)] if reads else []),
+        # Older helpers reject this action before kill instead of checking
+        # the replacement against ACLs that are about to disappear.
+        *([_guard_command("--check-replacement" if restart_requested else "--check", reads)]
+          if reads else []),
         *(
             [f"{common_env} {matrixd} kill --universe {q_universe}"]
             if restart_requested

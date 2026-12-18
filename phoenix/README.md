@@ -85,6 +85,18 @@ These permissions are optional and off by default.
    Quarantine uses its own signed helper policy. Restoring an item needs separate
    approval in Phoenix.
 
+When replacing a swarm, Railgun checks for child or parent access that
+would disappear when MatrixD removes the old grants. If this check fails,
+the running swarm stays up. Review the exact directories under **Watch Paths**
+and keep any required grants. Update the server's `matrix-guard-access`
+helper before replacing a swarm with managed directory grants.
+
+Phoenix keeps the connection credentials for dispatched launch attempts.
+**Failed** shows the exit code from a matching Railgun completion receipt.
+**Boot unconfirmed** means Phoenix lacks a confirmed result. **Boot confirmed**
+records a successful launch. **Saved** identifies older records without a
+recorded outcome. Check the live connection separately before deleting credentials.
+
 A newly granted directory can only be scanned after access is applied. If
 that check or launch fails, Railgun attempts to undo new grants. Removing a
 request and redeploying, or stopping via Railgun or administrative MatrixD kill,
@@ -291,6 +303,16 @@ matrixd list <- command on server
 
 Phoenix shows them in tree view with live updates.
 Click an agent → inspect threads, spawn count, flip-tripping alerts, and configuration.
+
+### Cockpit controls
+
+Choose a deployment and click **Connect**. On narrower screens, open the
+deployment list to see the full timestamp, short ID and launch result.
+
+In a session, select an agent in the tree. **Inspector**, **Config** and
+**Pause Logs** control the view. **Agent actions** contains Restart, Hotswap,
+Replace Source on server and Delete. **Swarm actions** contains Routes,
+Reload and Destroy remote universe.
 
 ### Adding an agent to an existing swarm
 

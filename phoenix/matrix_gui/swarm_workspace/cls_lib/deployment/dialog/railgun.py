@@ -19,6 +19,7 @@ import threading
 import time
 import hashlib
 import json
+import re
 from PyQt6.QtCore import QThread, pyqtSignal, QSize
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QTextEdit, QLabel, QHBoxLayout, QPushButton
@@ -46,14 +47,25 @@ class RailgunWorker(QThread):
         self._remote_started = False
         self._attempt_guard = threading.Lock()
         self.fresh_success = False
+        self.failure_code = None
         self._receipt_tail = ""
 
     def _stdout(self, data):
         text = data.decode(errors="replace")
-        self._receipt_tail = (self._receipt_tail + text)[-8192:]
-        marker = f"[RAILGUN][COMPLETED] request={self.opts.get('railgun_request_id')} exit=0"
-        if marker + "\n" in self._receipt_tail or marker + "\r\n" in self._receipt_tail:
-            self.fresh_success = True
+        lines = (self._receipt_tail + text).split("\n")
+        tail = lines.pop()
+        self._receipt_tail = tail if len(tail) <= 256 else "…"
+        request = self.opts.get("railgun_request_id")
+        if request:
+            marker = f"[RAILGUN][COMPLETED] request={request} exit="
+            for line in lines:
+                line = line.removesuffix("\r")
+                if not line.startswith(marker):
+                    continue
+                value = line[len(marker):]
+                if re.fullmatch(r"0|[1-9][0-9]{0,2}", value) and int(value) <= 255:
+                    self.fresh_success = value == "0"
+                    self.failure_code = int(value) or None
         self.sig_stdout.emit(text)
 
     def cancel(self):
@@ -349,6 +361,8 @@ class RailgunDialog(QDialog):
             if code == 0 and self.worker.fresh_success:
                 if not self._resolve_record(confirmed=True):
                     return
+            elif code != 0 and self.worker.failure_code == code:
+                self._record_failure(code)
             else:
                 self.console.append("[VAULT] Boot unconfirmed. Deployment details retained for recovery.")
         if self._success_cleanup and code == 0:
@@ -364,10 +378,17 @@ class RailgunDialog(QDialog):
             else:
                 self.console.append("[CLEANUP] Previous records retained: no fresh successful completion receipt (update MatrixOS helper if needed).")
 
-    def _resolve_record(self, *, confirmed):
+    def _record_failure(self, code):
+        if self._resolve_record(confirmed=False, failure_code=code):
+            self.console.append(f"[VAULT] Launch failed (exit {code}). Record retained for recovery.")
+
+    def _resolve_record(self, *, confirmed, failure_code=None):
         record_outcome, self._record_outcome = self._record_outcome, None
         try:
-            record_outcome(confirmed=confirmed)
+            if failure_code is None:
+                record_outcome(confirmed=confirmed)
+            else:
+                record_outcome(confirmed=False, failure_code=failure_code)
         except Exception as error:
             from matrix_gui.util.exception_diagnostics import log_exception_locations
             log_exception_locations("Railgun deployment outcome", error)
@@ -379,6 +400,8 @@ class RailgunDialog(QDialog):
         if self._record_outcome:
             if self.worker.fresh_success:
                 self._resolve_record(confirmed=True)
+            elif self.worker.failure_code is not None:
+                self._record_failure(self.worker.failure_code)
             elif not self.worker._remote_started:
                 if self._resolve_record(confirmed=False):
                     self.console.append("[VAULT] Removed the undispatched attempt.")

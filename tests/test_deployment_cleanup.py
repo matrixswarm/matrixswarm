@@ -8,8 +8,10 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phoenix"))
-from PyQt6.QtWidgets import QApplication
-from matrix_gui.modules.railgun.deployment_cleanup import prepare_cleanup, track_attempt
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QApplication, QDialog, QListWidget, QMessageBox
+from matrix_gui.modules.railgun.deployment_cleanup import deployment_status, prepare_cleanup, track_attempt
+from matrix_gui.modules.directive.directive_manager_dialog import DirectiveManagerDialog
 from matrix_gui.modules.directive.deploy_options_dialog import DeployOptionsDialog
 from matrix_gui.modules.vault.services.vault_core_singleton import VaultCoreSingleton
 from matrix_gui.swarm_workspace.cls_lib.deployment.dialog.railgun import RailgunDialog, RailgunWorker
@@ -156,6 +158,71 @@ class CleanupTests(unittest.TestCase):
         worker._stdout(marker[:25])
         worker._stdout(marker[25:])
         self.assertTrue(worker.fresh_success)
+
+    def test_failure_receipt_retains_recovery_and_never_cleans_previous(self):
+        request = "b" * 32
+        receipt = f"[RAILGUN][COMPLETED] request={request} exit=77\r\n".encode()
+        for lost in (True, False):
+            records = self.vault.data["deployments"]
+            records["new"] = dict(records["old"], railgun_pending=True)
+            opts = dict(railgun_request_id=request, success_cleanup=Mock(),
+                        record_outcome=track_attempt(self.vault, "new", records["new"]))
+            with patch.object(RailgunWorker, "start"):
+                dialog = RailgunDialog(None, {}, {}, "synthetic", opts)
+            self.addCleanup(dialog.deleteLater)
+            dialog.worker._remote_started = True
+            dialog.worker._stdout(receipt.replace(b"bbb", b"aaa") + receipt.replace(b"77", b"770"))
+            dialog.worker._stdout(receipt[:-1])
+            self.assertIsNone(dialog.worker.failure_code)
+            dialog.worker._stdout(receipt[-1:])
+            if lost:
+                dialog.fail("SSH reply lost")
+            else:
+                dialog.finish(77)
+            records = self.vault.data["deployments"]
+            opts["success_cleanup"].assert_not_called()
+            self.assertIn("old", records)
+            self.assertTrue(records["new"]["railgun_pending"])
+            self.assertEqual(deployment_status(records["new"]), "Failed (exit 77)")
+
+    def test_directive_list_preserves_identity_and_status_on_refresh(self):
+        store = self.vault.get_store.return_value
+        store.get_data.return_value = {
+            "failed": dict(label="same :: label", railgun_pending=True, railgun_exit_code=77),
+            "legacy": dict(label="same :: label"),
+            "unknown": dict(label="same :: label", railgun_pending=True),
+            "good": dict(label="same :: label", deployed_at="2026-12-16T09:10", railgun_exit_code=0),
+        }
+        dlg = DirectiveManagerDialog.__new__(DirectiveManagerDialog)
+        QDialog.__init__(dlg)
+        self.addCleanup(dlg.deleteLater)
+        widget = dlg.deployed_list_widget = QListWidget(dlg)
+        dlg._populate_deployed()
+        dlg.refresh_lists()
+        self.assertEqual(widget.count(), 4)
+        statuses = ["Boot confirmed", "Saved", "Failed (exit 77)", "Boot unconfirmed"]
+        for i, status in enumerate(statuses):
+            self.assertTrue(widget.item(i).text().startswith(status))
+        widget.setCurrentRow(2)
+        self.assertEqual(widget.currentItem().data(Qt.ItemDataRole.UserRole), "failed")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as confirm:
+            dlg._on_delete_deployed()
+        self.assertIn("Failed (exit 77)", confirm.call_args.args[2])
+        store.delete_dep.assert_called_once_with("failed")
+
+    def test_success_cleanup_preserves_failed_and_unconfirmed_attempts(self):
+        records = self.vault.data["deployments"]
+        records["new"]["railgun_pending"] = True
+        records["unknown"] = deepcopy(records["new"])
+        records["failed"] = dict(records["new"], railgun_exit_code=77)
+        cleanup = prepare_cleanup(self.vault, "new", True)
+        track_attempt(self.vault, "new", records["new"])(confirmed=True)
+        self.assertEqual(cleanup(), 1)
+        records = self.vault.data["deployments"]
+        self.assertNotIn("old", records)
+        self.assertEqual(deployment_status(records["new"]), "Boot confirmed")
+        self.assertEqual(deployment_status(records["unknown"]), "Boot unconfirmed")
+        self.assertEqual(deployment_status(records["failed"]), "Failed (exit 77)")
 
 
 if __name__ == "__main__":

@@ -11,6 +11,9 @@ from matrix_gui.theme.utils.hive_ui import COCKPIT_CONTENT_GUTTER
 from matrix_gui.modules.vault.services.vault_core_singleton import VaultCoreSingleton
 from matrix_gui.core.emit_gui_exception_log import emit_gui_exception_log
 from matrix_gui.core.event_bus import EventBus
+from matrix_gui.modules.railgun.deployment_cleanup import (
+    deployment_choices, deployment_stamp, deployment_status,
+)
 class PhoenixStaticPanel(QWidget):
     """
     Home HUD after vault unlock:
@@ -115,13 +118,11 @@ class PhoenixStaticPanel(QWidget):
             self.deployment_tree.clear()
             vault = self._vault()
             deployments = vault.get("deployments", {})
-            for dep_id, meta in deployments.items():
-                if not isinstance(meta, dict):
-                    continue
-                label = meta.get("label", dep_id)
-                if meta.get("railgun_pending"):
-                    label = f"{label} · Boot unconfirmed"
-                dep_item = QTreeWidgetItem([f"📦 {label}"])
+            for dep_id, meta in deployment_choices(deployments):
+                label = meta.get("label") or dep_id
+                dep_item = QTreeWidgetItem([
+                    f"📦 {deployment_status(meta)} · {label} · {deployment_stamp(meta)} · {dep_id[:6]}"
+                ])
                 dep_item.setData(0, Qt.ItemDataRole.UserRole, {"dep_id": dep_id, "meta": meta})
                 self.deployment_tree.addTopLevelItem(dep_item)
 
