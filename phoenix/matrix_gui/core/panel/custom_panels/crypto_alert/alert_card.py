@@ -1,5 +1,6 @@
 # Authored by Daniel F MacDonald and ChatGPT-5
 
+from decimal import Decimal
 import math
 import re
 import time
@@ -227,9 +228,9 @@ class AlertCard(QWidget):
         root.addWidget(self.conv_wrap)
         self.wallet_wrap = QWidget()
         wallet_layout = QVBoxLayout(self.wallet_wrap)
-        wallet_layout.addWidget(QLabel("Bitcoin mainnet public address:"))
+        wallet_layout.addWidget(QLabel("Bitcoin mainnet or Nano public address:"))
         self.address_edit = QLineEdit()
-        self.address_edit.setPlaceholderText("bc1… / 1… / 3…")
+        self.address_edit.setPlaceholderText("bc1… / 1… / 3… / nano_…")
         wallet_layout.addWidget(self.address_edit)
         wallet_layout.addWidget(QLabel("Check interval (seconds, minimum 30):"))
         self.poll_edit = QLineEdit("60")
@@ -404,7 +405,9 @@ class AlertCard(QWidget):
             d["to_asset"] = self.to_asset_edit.text().strip()
             d["from_amount"] = self.from_amount_edit.text().strip()
         if t == "wallet_change":
-            d["address"] = self.address_edit.text().strip()
+            address = self.address_edit.text().strip()
+            d["address"] = address
+            d["asset"] = "XNO" if address.startswith(("nano_", "xrb_")) else "BTC"
             d["poll_interval"] = self.poll_edit.text().strip()
 
         return d
@@ -437,8 +440,11 @@ class AlertCard(QWidget):
 
         if trigger == "wallet_change":
             address = self.address_edit.text().strip()
-            if not re.fullmatch(r"(?:[13][a-km-zA-HJ-NP-Z1-9]{25,34}|bc1[ac-hj-np-z02-9]{11,87})", address):
-                return "Enter a Bitcoin mainnet public address (1…, 3…, or bc1…).", self.address_edit
+            if address.startswith(("nano_", "xrb_")):
+                if not re.fullmatch(r"(?:nano_|xrb_)[13][13456789abcdefghijkmnopqrstuwxyz]{59}", address):
+                    return "Enter a Nano public address (nano_… or xrb_…).", self.address_edit
+            elif not re.fullmatch(r"(?:[13][a-km-zA-HJ-NP-Z1-9]{25,34}|bc1[ac-hj-np-z02-9]{11,87})", address):
+                return "Enter a Bitcoin mainnet or Nano public address.", self.address_edit
             return self._valid_number(self.poll_edit, "Check interval", 30, 3600)
 
         if trigger == "asset_conversion":
@@ -599,14 +605,22 @@ class AlertCard(QWidget):
         if t.startswith(("price_change", "price_delta")):
             conv_lines.append(f"Armed baseline: {self._runtime.get('baseline', 'waiting')}")
         if t == "wallet_change":
-            if "confirmed_sats" in self._live:
+            if "confirmed_raw" in self._live:
+                raw = Decimal(self._live["confirmed_raw"])
+                receivable = Decimal(self._live.get("pending_raw", 0))
+                conv_lines.append(f"Confirmed: {raw / Decimal(10 ** 30):.30f} XNO")
+                conv_lines.append(f"Receivable: {receivable / Decimal(10 ** 30):.30f} XNO")
+                conv_lines.append(f"Confirmed transactions: {self._live['confirmed_tx_count']}")
+                if "value_usdt" in self._live:
+                    conv_lines.append(f"Value: {self._live['value_usdt']:,.2f} USDT")
+            elif "confirmed_sats" in self._live:
                 conv_lines.append(f"Confirmed: {self._live['confirmed_sats'] / 1e8:.8f} BTC")
                 conv_lines.append(f"Pending net: {self._live['pending_sats'] / 1e8:+.8f} BTC")
                 conv_lines.append(f"Confirmed transactions: {self._live['confirmed_tx_count']}")
                 if "value_usdt" in self._live:
                     conv_lines.append(f"Value: {self._live['value_usdt']:,.2f} USDT")
             else:
-                conv_lines.append("Awaiting Bitcoin address statistics")
+                conv_lines.append("Awaiting Bitcoin or Nano address statistics")
         if "conversion_value" in self._live:
             conv_lines.append(f"Conversion: {self._live['conversion_value']:.8g} {self.to_asset_edit.text()}")
         if t == "asset_conversion" and "conversion_value" not in self._live:

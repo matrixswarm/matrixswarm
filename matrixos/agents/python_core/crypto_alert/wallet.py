@@ -1,6 +1,7 @@
-"""Read-only Bitcoin mainnet address statistics from Esplora."""
+"""Read-only Bitcoin mainnet (Esplora) and Nano (node RPC) address statistics."""
 from __future__ import annotations
 
+import hashlib
 import re
 import requests
 from urllib.parse import urlsplit
@@ -8,6 +9,11 @@ from urllib.parse import urlsplit
 
 ADDRESS_RE = re.compile(r"^(?:[13][a-km-zA-HJ-NP-Z1-9]{25,34}|bc1[ac-hj-np-z02-9]{11,87})$")
 DEFAULT_API = "https://blockstream.info/api"
+NANO_ALPHABET = "13456789abcdefghijkmnopqrstuwxyz"
+NANO_ADDRESS_RE = re.compile(
+    r"^(?:nano_|xrb_)[13][13456789abcdefghijkmnopqrstuwxyz]{59}$"
+)
+DEFAULT_NANO_RPC = "https://rpc.nano.to"
 
 
 def validate_api_url(value):
@@ -61,3 +67,69 @@ def fetch_address(address, api_url=DEFAULT_API):
             chunks.append(chunk)
         import json
         return parse_address_stats(json.loads(b"".join(chunks)), address)
+
+
+def validate_nano_address(address):
+    address = str(address).strip()
+    if not NANO_ADDRESS_RE.fullmatch(address):
+        raise ValueError("Enter a Nano public address (nano_… or xrb_…)")
+    prefix = "nano_" if address.startswith("nano_") else "xrb_"
+    value = 0
+    for char in address[len(prefix):]:
+        value = (value << 5) | NANO_ALPHABET.index(char)
+    public_key = (value >> 40).to_bytes(32, "big")
+    checksum = (value & 0xFFFFFFFFFF).to_bytes(5, "big")
+    if hashlib.blake2b(public_key, digest_size=5).digest()[::-1] != checksum:
+        raise ValueError("Nano address checksum is invalid")
+    return address
+
+
+def validate_nano_rpc_url(value):
+    url = str(value).strip().rstrip("/")
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+            or parsed.password or parsed.query or parsed.fragment):
+        raise ValueError("Nano node must be an HTTPS RPC URL")
+    return url
+
+
+def parse_nano_account(data, address):
+    if not isinstance(data, dict):
+        raise ValueError("Nano node returned no account statistics")
+    if data.get("error") == "Account not found":
+        return {"asset": "XNO", "confirmed_raw": 0, "pending_raw": 0,
+                "confirmed_tx_count": 0, "pending_tx_count": 0}
+    if data.get("error"):
+        raise ValueError("Nano node returned an error")
+    # Node RPC returns amounts and counts as decimal strings. With
+    # include_confirmed the confirmed_* fields exclude unconfirmed blocks.
+    def amount(name):
+        value = data.get(name)
+        if not isinstance(value, str) or not value.isdigit():
+            raise ValueError("Nano node returned invalid account amounts")
+        return int(value)
+    balance = amount("confirmed_balance")
+    height = amount("confirmed_height")
+    receivable = amount("receivable") if "receivable" in data else 0
+    return {"asset": "XNO", "confirmed_raw": balance, "pending_raw": receivable,
+            "confirmed_tx_count": height, "pending_tx_count": 0}
+
+
+def fetch_nano_account(address, rpc_url=DEFAULT_NANO_RPC):
+    address = validate_nano_address(address)
+    url = validate_nano_rpc_url(rpc_url)
+    body = {"action": "account_info", "account": address,
+            "receivable": "true", "include_confirmed": "true"}
+    with requests.post(url, json=body, timeout=(5, 10), stream=True,
+                       allow_redirects=False) as response:
+        response.raise_for_status()
+        if response.status_code != 200:
+            raise ValueError("Nano node did not return account statistics")
+        chunks, size = [], 0
+        for chunk in response.iter_content(8192):
+            size += len(chunk)
+            if size > 65536:
+                raise ValueError("Nano node response is too large")
+            chunks.append(chunk)
+        import json
+        return parse_nano_account(json.loads(b"".join(chunks)), address)

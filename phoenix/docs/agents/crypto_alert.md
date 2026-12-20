@@ -1,6 +1,6 @@
-# Crypto Alert: Phemex prices and Bitcoin watches
+# Crypto Alert: Phemex prices and Bitcoin and Nano watches
 
-`crypto_alert` provides read-only market and Bitcoin-address alerts, with a Phoenix
+`crypto_alert` provides read-only market and Bitcoin- or Nano-address alerts, with a Phoenix
 CRUD panel. It never places orders, signs transactions, or requests seed phrases,
 private keys, exchange credentials, or extended wallet keys.
 
@@ -10,7 +10,8 @@ private keys, exchange credentials, or extended wallet keys.
 2. Resolve `packet_signing` and assign a dedicated `persistent_state` registry
    profile, just as for Forensic Detective. Keep that same profile for later
    redeployments. Do not share one profile between running crypto agents.
-3. In the agent Config editor choose the Bitcoin Esplora HTTPS API and the alert
+3. In the agent Config editor choose the Bitcoin Esplora HTTPS API, the Nano node
+   RPC HTTPS URL (default `https://rpc.nano.to`), and the alert
    delivery role (default `hive.alert`). Include a relay advertising that role and
    its appropriate handler. The normal RPC/WebSocket return path must be running.
 4. Railgun-deploy the updated MatrixOS sources and updated Phoenix metadata.
@@ -51,7 +52,7 @@ documents the ticker protocol but still contains the older WebSocket address.
 | `price_change_above` / `price_change_below` | Positive percentage magnitude up/down since this watch's armed baseline, not a rolling 24-hour change. |
 | `price_delta_above` / `price_delta_below` | Positive absolute magnitude up/down in the pair's quote units since the armed baseline. |
 | `asset_conversion` | Source amount × source USDT price ÷ target USDT price reaches the threshold in target units. Uses crossing/rearm behavior. |
-| `wallet_change` | Confirmed Bitcoin address balance or confirmed transaction count changes. |
+| `wallet_change` | Confirmed Bitcoin or Nano (XNO) address balance or confirmed transaction count changes. |
 
 Percentage/delta baselines reset after a trigger. Every watch has an optional
 label, active switch, notification switch, panel-stream switch, cooldown seconds,
@@ -63,13 +64,22 @@ Unchanged watches retain their state. Pausing stops the watch worker; turning
 notifications off leaves observation running. Turning panel streaming off does
 not stop remote monitoring.
 
-## Bitcoin address watch and privacy
+## Bitcoin and Nano address watch and privacy
 
-The default API is `https://blockstream.info/api`. Only
+Bitcoin uses the default Esplora API `https://blockstream.info/api`. Only
 `GET /address/<public-address>` is used, with TLS verification, timeouts, a response
 size limit, and no automatic redirect following. The panel shows confirmed BTC,
 pending net BTC, confirmed transaction count, and USDT valuation when a fresh BTC
 price is available. Confirmed-change detection continues without Phemex.
+
+Nano (XNO) uses the default node RPC `https://rpc.nano.to` and only the
+`account_info` action with `include_confirmed`, so alerts use the confirmed
+balance and confirmed block height. Addresses are validated by their `nano_`/`xrb_` prefix,
+alphabet, and BLAKE2b checksum. Balances are kept in raw (1 XNO = 10^30 raw);
+the panel shows confirmed XNO, receivable XNO, and the account block count.
+Nano has no token contract address and no transaction fee. A USDT valuation is
+shown only while Phemex publishes a fresh XNO spot price; change detection
+works without it.
 
 The initial lookup establishes a baseline without replaying historical activity.
 Pending transactions do not trigger. Changes to the confirmed transaction count
@@ -79,12 +89,13 @@ can also change these values. This is periodic address-state monitoring, not a
 complete transaction ledger; intermediate changes between polls can be missed.
 The default poll interval is 60 seconds (minimum 30).
 
-This watches **individual Bitcoin mainnet addresses**, not an entire HD wallet or
-all change addresses. Add each address you want watched. No Ethereum/ERC-20 wallet
-indexing or xpub scanning is included.
+This watches **individual Bitcoin mainnet or Nano addresses**, not an entire HD
+wallet or all change addresses. Add each address you want watched. No Ethereum/ERC-20
+wallet indexing or xpub scanning is included.
 
-A public explorer sees your queried addresses and network origin. For better
-privacy, configure your own HTTPS [Esplora server](https://github.com/Blockstream/esplora/blob/master/API.md).
+A public explorer or Nano node sees your queried addresses and network origin. For
+better privacy, configure your own HTTPS [Esplora server](https://github.com/Blockstream/esplora/blob/master/API.md)
+or Nano node.
 An explorer indexes blockchain data; it is not a wallet and cannot spend funds.
 Your self-hosted server still needs a trusted TLS certificate or a correctly
 configured CA bundle. Do not disable certificate verification.

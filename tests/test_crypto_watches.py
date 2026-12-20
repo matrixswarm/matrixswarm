@@ -15,10 +15,14 @@ sys.path.insert(0, str(ROOT / "matrixos" / "agents" / "python_core"))
 sys.path.insert(0, str(ROOT / "matrixos"))
 from crypto_alert.engine import AlertEngine, normalize_alert, evaluate_rule
 from crypto_alert.market import PhemexFeed, parse_ticker, PHEMEX_URL
-from crypto_alert.wallet import parse_address_stats, validate_address, validate_api_url, fetch_address
+from crypto_alert.wallet import (
+    fetch_address, fetch_nano_account, parse_address_stats, parse_nano_account,
+    validate_address, validate_api_url, validate_nano_address, validate_nano_rpc_url,
+)
 from core.python_core.mixin.encrypted_state import EncryptedStateMixin, EncryptedStateError
 
 ADDRESS = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"  # public genesis address, fixtures only
+NANO_ADDRESS = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
 
 
 def ticker(symbol="sBTCUSDT", price=60000, ts=None):
@@ -221,6 +225,56 @@ class WalletTests(unittest.TestCase):
             with self.assertRaises(ValueError): fetch_address(ADDRESS)
             self.assertEqual(get.call_args.kwargs["timeout"], (5, 10))
             self.assertFalse(get.call_args.kwargs["allow_redirects"])
+
+    def test_nano_address_checksum_and_account_info(self):
+        self.assertEqual(validate_nano_address(NANO_ADDRESS), NANO_ADDRESS)
+        legacy = "xrb_" + NANO_ADDRESS[5:]
+        self.assertEqual(validate_nano_address(legacy), legacy)
+        for bad in (NANO_ADDRESS[:-1] + "4", "nano_" + "1" * 60, "ban_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"):
+            with self.assertRaises(ValueError): validate_nano_address(bad)
+        # Shape of a node account_info reply with include_confirmed: decimal strings,
+        # and an unconfirmed frontier block that must not count yet.
+        reply = {"balance": "3000000000000000000000000000000", "block_count": "3",
+                 "confirmed_balance": "1000000000000000000000000000000", "confirmed_height": "2",
+                 "receivable": "5", "confirmed_receivable": "0"}
+        parsed = parse_nano_account(reply, NANO_ADDRESS)
+        self.assertEqual(parsed["confirmed_raw"], 10 ** 30)
+        self.assertEqual(parsed["confirmed_tx_count"], 2)
+        self.assertEqual(parsed["pending_raw"], 5)
+        self.assertEqual(parse_nano_account({"error": "Account not found"}, NANO_ADDRESS)["confirmed_raw"], 0)
+        for bad in ({"error": "Bad account number"}, dict(reply, confirmed_balance="x"),
+                    dict(reply, confirmed_balance=-1), dict(reply, confirmed_height=2),
+                    {"balance": "1", "block_count": "1"}):
+            with self.assertRaises(ValueError): parse_nano_account(bad, NANO_ADDRESS)
+
+    def test_nano_rpc_is_https_bounded_and_posts_account_info(self):
+        for url in ("http://localhost/rpc", "https://user:secret@example.com/rpc", "https://example.com/?key=x"):
+            with self.assertRaises(ValueError): validate_nano_rpc_url(url)
+        with patch("crypto_alert.wallet.requests.post") as post:
+            response = post.return_value.__enter__.return_value
+            response.status_code = 200
+            response.iter_content.return_value = [b"x" * 65537]
+            with self.assertRaises(ValueError): fetch_nano_account(NANO_ADDRESS)
+            self.assertEqual(post.call_args.args[0], "https://rpc.nano.to")
+            self.assertEqual(post.call_args.kwargs["json"]["action"], "account_info")
+            self.assertEqual(post.call_args.kwargs["json"]["account"], NANO_ADDRESS)
+            self.assertEqual(post.call_args.kwargs["json"]["include_confirmed"], "true")
+            self.assertEqual(post.call_args.kwargs["timeout"], (5, 10))
+            self.assertFalse(post.call_args.kwargs["allow_redirects"])
+
+    def test_nano_rule_infers_asset_and_reports_raw_change(self):
+        alert = rule(trigger_type="wallet_change", address=NANO_ADDRESS)
+        self.assertEqual(alert["asset"], "XNO")
+        self.assertEqual(alert["pair"], "XNO/USDT")
+        wallet = dict(asset="XNO", confirmed_raw=10 ** 30, pending_raw=0,
+                      confirmed_tx_count=1, pending_tx_count=0)
+        state, message = step(alert, {}, wallet=wallet)
+        self.assertIsNone(message)
+        wallet.update(confirmed_raw=2 * 10 ** 30)
+        state, message = step(alert, state, wallet=wallet)
+        self.assertIn("Nano", message)
+        self.assertIn("+1.000000000000000000000000000000 XNO", message)
+        self.assertIsNone(step(alert, deepcopy(state), wallet=wallet)[1])
 
 
 class FakeFeed:
