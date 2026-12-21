@@ -22,6 +22,9 @@ class Packet(BasePacket):
                 "content": data.get("content", {}),
                 # if set locate the service under core.python_core.* and inject data then inject inside handler
             }
+            # Reconstruct the authenticated routing reference at the receiving agent.
+            if "updates_ref" in data:
+                self._payload["updates_ref"] = data["updates_ref"]
             self._data = data
             self._error_code = 0
             self._error_msg = ""

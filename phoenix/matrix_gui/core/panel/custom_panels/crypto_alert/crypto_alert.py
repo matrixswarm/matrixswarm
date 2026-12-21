@@ -285,6 +285,9 @@ class CryptoAlert(PhoenixPanelInterface):
             card.set_snapshot(live.get(card.alert_id, {}), runtime.get(card.alert_id, {}))
 
     def _start_price_stream(self):
+        if not self.automatic_updates():
+            self.feed_label.setText("On demand · Reload Saved for a snapshot. Price alerts remain active.")
+            return
         try:
             self._send("stream_prices")
         except Exception:
@@ -301,7 +304,7 @@ class CryptoAlert(PhoenixPanelInterface):
             self.pending = None
             self._set_busy(False)
             self.status_label.setText("No acknowledgment. Draft kept; Reload Saved to confirm what the agent stored.")
-        if self._last_update is not None and time.monotonic() - self._last_update > 15:
+        if self.automatic_updates() and self._last_update is not None and time.monotonic() - self._last_update > 15:
             self.feed_label.setText("Panel stream stale — waiting for the agent; displayed values may be old.")
         for card in self.alert_cards:
             card.render_boiler()

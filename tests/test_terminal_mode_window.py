@@ -83,6 +83,29 @@ class TerminalModeWindowTests(unittest.TestCase):
         self.assertNotIn(first._vault_closed, listeners)
         self.assertNotIn(second._vault_closed, listeners)
 
+    def test_new_sessions_keep_their_own_mode_and_leave_vault_untouched(self):
+        panel = PhoenixControlPanel()
+        self.addCleanup(panel.deleteLater)
+        self.addCleanup(EventBus.off, "vault.unlocked", panel.on_vault_unlocked)
+        self.addCleanup(EventBus.off, "vault.core.update", panel.on_vault_update)
+        panel.deployment_selector.addItem("fixture", "test")
+        panel.deployment_selector.setCurrentIndex(0)
+        saved = {"label": "current"}
+        with patch("matrix_gui.modules.access_control.gates.require_normal_mode"), patch(
+                "matrix_gui.core.phoenix_control_panel.VaultCoreSingleton.get") as vault, patch.object(
+                EventBus, "emit") as emit:
+            vault.return_value.read.return_value = {"deployments": {"test": saved}}
+            for index in (0, 1, 2):
+                panel.update_selector.setCurrentIndex(index)
+                panel.launch_deployment_dialog()
+            calls = [c for c in emit.call_args_list if c.args[0] == "session.open.requested"]
+            classic, live, once = [call.kwargs["deployment"] for call in calls]
+            self.assertNotIn("_updates_ticket", classic)
+            self.assertEqual("live", live["_updates_mode"])
+            self.assertEqual("once", once["_updates_mode"])
+            self.assertNotEqual(live["_updates_ticket"], once["_updates_ticket"])
+            self.assertEqual(saved, {"label": "current"})
+
     def test_top_bar_opens_ai_mode_with_a_white_icon(self):
         panel = PhoenixControlPanel()
         self.addCleanup(panel.deleteLater)

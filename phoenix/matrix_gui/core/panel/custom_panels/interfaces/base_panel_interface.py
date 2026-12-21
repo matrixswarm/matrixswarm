@@ -14,6 +14,11 @@ class PhoenixPanelInterface(QWidget, metaclass=PanelABCMeta):
 
     cache_panel = True
 
+    def automatic_updates(self):
+        """An explicit panel command is independent of the tab's polling policy."""
+        policy = getattr(self.session_window, "updates", None)
+        return not policy or not policy.ticket or (policy.ready and policy.mode == "live")
+
     def __init__(self, session_id, bus, node=None, session_window=None):
         super().__init__(session_window)
         self.session_id = session_id

@@ -184,6 +184,25 @@ class InboundDispatcher:
         verified_sender = next((agent.get("universal_id")
                                 for agent in deployment.get("agents", [])
                                 if isinstance(agent, dict) and agent.get("serial") == serial), None)
+        if handler == "agent_tree_master.update":
+            from matrix_gui.core.class_lib.packet_delivery.utility.security.packet_security import resolve_matrix_universal_id
+            try:
+                root_uid = resolve_matrix_universal_id(deployment)
+            except ValueError:
+                return
+            if (verified_sender != root_uid
+                    or not isinstance(directive.get("content"), dict)
+                    or directive["content"].get("universal_id") != root_uid
+                    or directive.get("session_id") != self._session_id):
+                return
+            policy = getattr(self, "update_policy", None)
+            if policy is not None and not policy.accepts(directive):
+                return
+        if handler == "agent_log_view.update" and deployment.get("_updates_ticket"):
+            log_agents = {a.get("universal_id") for a in deployment.get("agents", [])
+                          if isinstance(a, dict) and a.get("name") == "log_streamer"}
+            if not verified_sender or verified_sender not in log_agents:
+                return
         verified_payload = {
             "verified_sender": verified_sender,
             "handler": handler,
@@ -191,6 +210,9 @@ class InboundDispatcher:
             "timestamp": packet_timestamp,
             "ts": packet_timestamp,
         }
+        if handler == "agent_tree_master.update":
+            for key in ("updates_ref", "updates_mode", "requested"):
+                verified_payload[key] = directive.get(key)
         # Only an authenticated inner directive may attach a runtime binding.
         runtime_id = directive.get("runtime_id")
         if isinstance(runtime_id, str) and 0 < len(runtime_id) <= 32 and all(c in "0123456789_" for c in runtime_id):

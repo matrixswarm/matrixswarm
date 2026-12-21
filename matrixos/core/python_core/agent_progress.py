@@ -13,7 +13,8 @@ import tempfile
 import threading
 import time
 
-OPERATIONS = {"llm_chat", "llm_embeddings", "llm_clusters", "log_read",
+OPERATIONS = {"reflex_inbox", "reflex_dispatch", "reflex_reply",
+              "directory_scan", "directory_notify", "llm_chat", "llm_embeddings", "llm_clusters", "log_read",
               "watch_setup", "event_listener", "quarantine", "site_checks", "traffic_read",
               "collector_read", "inbox_setup", "inbox_list", "inbox_read", "inbox_begin",
               "inbox_chunk", "inbox_commit", "inbox_cancel", "inbox_delete", "inbox_cleanup", "inbox_reply"}

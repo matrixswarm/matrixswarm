@@ -476,6 +476,8 @@ class RsyncBoy(PhoenixPanelInterface):
             )
 
     def _refresh_running_jobs(self):
+        if not self.automatic_updates():
+            return
         if (
             self.revision is not None
             and not self.pending

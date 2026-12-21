@@ -1,5 +1,6 @@
 """Exercise real agent handlers without booting a swarm or opening sockets."""
 import ast
+import asyncio
 from copy import deepcopy
 import json
 import os
@@ -10,7 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -250,15 +251,26 @@ class ProtocolTests(unittest.TestCase):
         relay.debug.is_enabled.return_value = False
         relay.loop = object()
         session_a, session_b = Mock(), Mock()
-        session_a.send.return_value = "to-session-a"
+        session_a.send, session_b.send = AsyncMock(), AsyncMock()
         relay._sessions = {"session-a": {"ws": session_a},
                            "session-b": {"ws": session_b}}
         namespace["cmd_rpc_route"](relay, {"sealed": True},
                                     {"session_id": "session-a"},
                                     IdentityObject(True, "drop-one"))
-        session_a.send.assert_called_once_with('{"sealed":true}')
+        scheduler.assert_called_once()
+        delivery, loop = scheduler.call_args.args
+        self.assertIs(loop, relay.loop)
+        asyncio.run(delivery)
+        session_a.send.assert_awaited_once_with('{"sealed":true}')
         session_b.send.assert_not_called()
-        scheduler.assert_called_once_with("to-session-a", relay.loop)
+
+        # Do not deliver a queued frame to a connection replaced after scheduling.
+        namespace["cmd_rpc_route"](relay, {"sealed": True}, {"session_id": "session-a"},
+                                    IdentityObject(True, "drop-one"))
+        relay._sessions["session-a"]["ws"] = session_b
+        asyncio.run(scheduler.call_args.args[0])
+        session_a.send.assert_awaited_once()
+        session_b.send.assert_not_called()
 
     def test_email_egress_defensive_disposal_log_is_rate_limited(self):
         path = ROOT / "matrixos/agents/python_core/matrix_email_egress/matrix_email_egress.py"
@@ -312,6 +324,13 @@ class ProtocolTests(unittest.TestCase):
         matrix.pass_packet.assert_called_once()
         self.assertEqual(matrix.pass_packet.call_args.args[1], "crypto-two")
         self.assertNotIn("/private/server/path", str(matrix.log.call_args_list))
+        matrix.pass_packet.reset_mock()
+        alarm_payload = dict(self.content, target_universal_id="crypto-two", location="private-alarm-fixture")
+        namespace["_cmd_service_request"](
+            matrix, {"service": "hive.global_alarm.get", "payload": alarm_payload}, None)
+        matrix.pass_packet.assert_called_once()
+        self.assertEqual(matrix.pass_packet.call_args.args[1], "crypto-two")
+        self.assertNotIn("private-alarm-fixture", str(matrix.log.call_args_list))
         # Drop Vault must also target one agent and keep pasted data out of Matrix logs.
         matrix.pass_packet.reset_mock()
         drop_payload = dict(self.content, target_universal_id="crypto-two",

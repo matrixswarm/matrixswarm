@@ -1,0 +1,21 @@
+{
+  "name": "directory_integrity",
+  "universal_id": "directory-integrity",
+  "description": "Read-only file integrity and access checks for one approved web directory. Reports changes and scan failures to hive.alert.",
+  "groups": ["monitoring"],
+  "keywords": ["files", "integrity", "permissions", "directory"],
+  "constraints": [{"packet_signing": {"in": true, "out": true}}],
+  "config": {
+    "ui": {"agent_tree": {"emoji": "🔎"}},
+    "directory": "",
+    "interval_sec": 300,
+    "expected_sha256": "",
+    "allowed_requesters": [],
+    "service-manager": [{
+      "role": ["hive.directory.check@cmd_check_directory"],
+      "scope": ["parent", "any"],
+      "auth": {"sig": true},
+      "exclusive": false
+    }]
+  }
+}

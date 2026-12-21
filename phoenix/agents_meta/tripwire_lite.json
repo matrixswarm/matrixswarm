@@ -52,12 +52,6 @@
                 "recursive": true,
                 "watch_dirs": true,
                 "watch_files": true
-            },
-            {
-                "path": "/your/webserver/or/whatever/youwant",
-                "recursive": false,
-                "watch_dirs": true,
-                "watch_files": true
             }
         ],
         "ignore_paths": [

@@ -1,95 +1,71 @@
 # Authored by Daniel F MacDonald and ChatGPT
-# Commander Edition — Email Snake-Tail Queue
-import time, threading
+"""Bounded FIFO admission and concurrency for one running email relay."""
+from collections import deque
+import threading
+
 
 class EmailQueueManager:
     MAX_ACTIVE = 10
-    MAX_QUEUE = 10
-    WORKER_TIMEOUT = 30  # seconds before kill
+    MAX_QUEUE = 128
+    MAX_BYTES = 8 * 1024 * 1024
 
     def __init__(self, log, thread_launcher):
         self.log = log
         self.thread_launcher = thread_launcher
-
-        self.log(f"[EMAIL_QUEUE] Manager instance id={id(self)} created")
-
-        self.active = {}  # worker_id -> start_time
-        self.queue = []  # FILO stack for payloads
-        self.lock = threading.Lock()
+        self.queue = deque()
+        self.active = set()
+        self.buffered = 0
+        self.rejected = 0
+        self.peak = 0
+        self.condition = threading.Condition()
         self.running = True
+        self.manager = threading.Thread(target=self._loop, name="email-queue", daemon=True)
+        self.manager.start()
 
-        # Spawn manager thread
-        threading.Thread(target=self._loop, daemon=True).start()
-        self.log("[EMAIL_QUEUE] Manager operational.")
-
-    # ------------------------------------------------------------------
     def enqueue(self, payload):
-        with self.lock:
-            if len(self.queue) >= self.MAX_QUEUE:
-                dropped = self.queue.pop(0)
-                self.log(f"[EMAIL_QUEUE] ⚠️ Dropped oldest queued email (FILO).")
+        # Only retain scalar SMTP fields, never a reference to the whole agent.
+        fields = {k: payload[k] for k in (
+            "smtp_server", "smtp_port", "encryption", "from_addr", "to_addr",
+            "password", "subject", "body")}
+        if any(type(v) not in (int, str) for v in fields.values()):
+            raise ValueError("Invalid SMTP fields")
+        size = sum(len(str(v).encode("utf-8")) for v in fields.values())
+        with self.condition:
+            if (self.running and len(self.queue) < self.MAX_QUEUE
+                    and self.buffered + size <= self.MAX_BYTES):
+                self.queue.append((fields, size))
+                self.buffered += size
+                self.peak = max(self.peak, len(self.queue))
+                self.condition.notify()
+                return True
+            self.rejected += 1
+            count = self.rejected
+        self.log(f"[EMAIL_QUEUE] Admission refused. New message rejected. Total={count}", level="ERROR")
+        return False
 
-            self.queue.append(payload)
-            self.log(f"[EMAIL_QUEUE] 📬 Enqueued email. Queue size={len(self.queue)}")
-
-    # ------------------------------------------------------------------
-    def _launch_worker(self, payload):
-        context = {"payload": payload, "queue_manager": self}
-
-        worker_id = self.thread_launcher.launch(
-            "email_send.factory.email_sender_thread.EmailSenderThread",
-            context=context,
-            persist=False,
-        )
-
-        # Inject the ID directly into the existing context dict
-        context["thread_id"] = worker_id
-
-        self.active[worker_id] = time.time()
-        self.log(f"[EMAIL_QUEUE] 🚀 Worker {worker_id} launched.")
-
-    # ------------------------------------------------------------------
-    def _cleanup_dead_workers(self):
-        now = time.time()
-        expired = [wid for wid, t0 in self.active.items()
-                   if now - t0 > self.WORKER_TIMEOUT]
-
-        for wid in expired:
-            self.log(f"[EMAIL_QUEUE] ⚠️ Worker {wid} timed out — auto cleanup.")
-            self.active.pop(wid, None)
-
-    # ------------------------------------------------------------------
-    def thread_finished(self, worker_id):
-        self.log(f"[EMAIL_QUEUE] thread_finished called on id {id(self)} "
-                 f"active={len(self.active)} before pop")
-        with self.lock:
-            if worker_id in self.active:
-                self.log(f"[EMAIL_QUEUE] 🧹 Worker {worker_id} reported completion — removing from active.")
-                self.active.pop(worker_id, None)
-
-        self.last_activity = time.time()
-        # kick the manager thread
-        try:
-            threading.Thread(target=self._drain_once, daemon=True).start()
-        except Exception as e:
-            self.log(f"[EMAIL_QUEUE] wake failed: {e}")
-
-    def _drain_once(self):
-        with self.lock:
-            while len(self.active) < self.MAX_ACTIVE and self.queue:
-                payload = self.queue.pop()
-                self._launch_worker(payload)
+    def _completed(self, record):
+        # The launcher's finally block also runs when worker construction fails.
+        with self.condition:
+            self.active.discard(record["thread_id"])
+            self.condition.notify()
 
     def _loop(self):
-        self.log("[EMAIL_QUEUE] Loop thread started.")
-        try:
-            while self.running:
-                time.sleep(0.25)
-                with self.lock:
-                    self._cleanup_dead_workers()
-                    while len(self.active) < self.MAX_ACTIVE and self.queue:
-                        payload = self.queue.pop()
-                        self._launch_worker(payload)
-        except Exception as e:
-            import traceback
-            self.log(f"[EMAIL_QUEUE] FATAL: queue loop crashed {e}\n{traceback.format_exc()}")
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: not self.running or
+                                        (self.queue and len(self.active) < self.MAX_ACTIVE))
+                if not self.running:
+                    return
+                fields, size = self.queue.popleft()
+                self.buffered -= size
+                try:
+                    # Register before the completion callback can acquire the lock.
+                    # A slow send keeps its slot until the worker really exits.
+                    worker_id = self.thread_launcher.launch(
+                        "email_send.factory.email_sender_thread.EmailSenderThread",
+                        context={"payload": fields}, persist=False, on_complete=self._completed)
+                    self.active.add(worker_id)
+                except Exception as exc:
+                    self.log(f"[EMAIL_QUEUE] Send could not start ({type(exc).__name__}).", level="ERROR")
+                finally:
+                    del fields

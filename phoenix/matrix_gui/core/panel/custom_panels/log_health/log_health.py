@@ -68,6 +68,9 @@ class LogHealth(PhoenixPanelInterface):
         self.pause.setCheckable(True)
         self.pause.toggled.connect(self._pause_changed)
         row.addWidget(self.pause)
+        self.refresh_once = QPushButton("Refresh once")
+        self.refresh_once.clicked.connect(lambda: self._request("snapshot"))
+        row.addWidget(self.refresh_once)
         self.access = QPushButton("Check access")
         self.access.clicked.connect(lambda: self._request("snapshot", check_access=True))
         row.addWidget(self.access)
@@ -310,10 +313,10 @@ class LogHealth(PhoenixPanelInterface):
                 message = ("No signed reply. Check connection and deploy Log Health with its monitor routes and packet signing."
                            if kind == "snapshot" else "Oracle did not reply. Check its configuration and logs.")
                 self._failure(kind, message)
-        if now >= self._next_poll:
+        if self.automatic_updates() and now >= self._next_poll:
             self._next_poll = now + 2
             self._request("snapshot")
-        if self._last_reply is not None and now - self._last_reply > 20:
+        if self.automatic_updates() and self._last_reply is not None and now - self._last_reply > 20:
             self.status_label.setText("Connection stale — displayed entries may be old.")
 
     def _connect_signals(self):

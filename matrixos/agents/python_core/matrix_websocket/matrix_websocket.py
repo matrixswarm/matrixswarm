@@ -184,7 +184,7 @@ class Agent(BootAgent):
             self._key_pem = pem_fix(key_pem)
             self._ca_pem = pem_fix(ca_pem)
 
-            # track expected client SPKI pin (not enforced)
+            # Enforce this client SPKI pin before the signed session hello.
             self._expected_peer_spki = client_cert.get("spki_pin")
 
             #FAILSAFE
@@ -639,6 +639,14 @@ class Agent(BootAgent):
                 return None
 
             sid = hello["session_id"]
+            if "updates_ticket" in hello:
+                from core.python_core import session_updates as updates
+                directory = updates.folder(self, agent_id)
+                directory.mkdir(exist_ok=True)
+                if not updates.valid_id(hello["updates_ticket"]) or not updates.register(
+                        directory, sid, hello["updates_ticket"], reset=True):
+                    await websocket.close(reason="invalid session registration")
+                    return None
             websocket.session_id = sid
             self._sessions[sid] = {
                 "ws": websocket,
@@ -748,6 +756,8 @@ class Agent(BootAgent):
         if remove:
             if os.path.exists(flag):
                 os.remove(flag)
+            from core.python_core.session_updates import retire
+            retire(base, session_id)
             return
 
         open(flag, "w").close()
@@ -780,6 +790,8 @@ class Agent(BootAgent):
                 if (sid and sid not in active) or (now - os.path.getmtime(fpath) > 900):
                     try:
                         os.remove(fpath)
+                        from core.python_core.session_updates import retire
+                        retire(broadcast_dir, sid)
                         removed += 1
                     except Exception:
                         continue
@@ -802,6 +814,9 @@ class Agent(BootAgent):
         """
         try:
 
+            from core.python_core.session_updates import forward
+            if not forward(self, packet):
+                return
             session_id = packet.get("session_id", False)
             #Note: never depend on origin, you should only depend on identity, and that is only live when encryption is turned on for the swarm
             #      because that is cryptigraphically certain to be the agent
@@ -821,7 +836,11 @@ class Agent(BootAgent):
                     self.log(f"[WS][ROUTER] Directing to session {session_id} : Sender: {sender}")
 
                 data = json.dumps(content, separators=(",", ":"), sort_keys=False)
-                asyncio.run_coroutine_threadsafe(websocket.send(data), self.loop)
+                async def deliver():
+                    # A session can disconnect or switch modes while the frame waits.
+                    if self._sessions.get(session_id, {}).get("ws") is websocket and forward(self, packet):
+                        await websocket.send(data)
+                asyncio.run_coroutine_threadsafe(deliver(), self.loop)
 
             else:
                 if session_id:

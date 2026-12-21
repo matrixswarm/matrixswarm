@@ -9,6 +9,7 @@ for _path in (os.getenv("SITE_ROOT"), os.getenv("AGENT_PATH")):
         sys.path.insert(0, _path)
 
 from core.python_core.boot_agent import BootAgent
+from core.python_core.mixin.reflex_service import serve_reflex
 from core.python_core.class_lib.logging.logger import Logger
 from core.python_core.class_lib.packet_delivery.utility.encryption.utility.identity import IdentityObject
 
@@ -32,6 +33,16 @@ class Agent(BootAgent):
     def post_boot(self):
         self.log(f"Alert Recorder v{self.AGENT_VERSION} ready for hive.alert (log only).")
 
+    def cmd_reflex_summary(self, content, packet, identity=None):
+        # Counts only, scoped to this recorder process. Never expose raw alert text.
+        def observe():
+            return dict(getattr(self, "_reflex_counts", self._empty_counts()))
+        return serve_reflex(self, content, identity, "alerts.summary", observe)
+
+    @staticmethod
+    def _empty_counts():
+        return dict(info=0, warning=0, critical=0, other=0)
+
     def cmd_send_alert_msg(self, content, packet, identity: IdentityObject = None):
         # Only the receiver's verified identity can attribute this hop.
         sender = None
@@ -51,6 +62,10 @@ class Agent(BootAgent):
         if not isinstance(embed, dict):
             embed = {}
         level = _text(content.get("level"), 24) or "unspecified"
+        if not hasattr(self, "_reflex_counts"):
+            self._reflex_counts = self._empty_counts()
+        bucket = level.lower()
+        self._reflex_counts[bucket if bucket in self._reflex_counts else "other"] += 1
         details = [f"{prefix} level={level}"]
         for key, value in (("cause", content.get("cause")), ("title", embed.get("title")),
                            ("footer", embed.get("footer"))):

@@ -60,6 +60,8 @@ class SSHIngressConnector(SSHConnector):
     def _control(self, action, *, packet_id=None, transport_id=None):
         transport_id = transport_id or uuid.uuid4().hex
         body = {"action": action, "session_id": self.session_id, "transport_id": transport_id}
+        if self.deployment.get("_updates_ticket"):
+            body["updates_ticket"] = self.deployment["_updates_ticket"]
         if packet_id is not None:
             body["packet_id"] = packet_id
         envelope = wrap_packet_securely(

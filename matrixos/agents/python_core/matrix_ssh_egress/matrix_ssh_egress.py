@@ -125,6 +125,9 @@ class Agent(SSHIngressAgent):
             if action == "hello":
                 if session_id not in self._sessions and len(self._sessions) >= 64:
                     return False
+                from core.python_core.session_updates import register
+                if not register(self.broadcast, session_id, control.get("updates_ticket")):
+                    return False
                 self._sessions[session_id] = time.monotonic()
                 self._session_dir(session_id)
                 flag = self.broadcast / f"connected.flag.{session_id}"
@@ -148,14 +151,18 @@ class Agent(SSHIngressAgent):
         with self._spool_lock:
             for session_id in list(self._sessions):
                 if not self._active(session_id):
+                    from core.python_core.session_updates import retire
                     self._sessions.pop(session_id, None)
                     (self.broadcast / f"connected.flag.{session_id}").unlink(missing_ok=True)
+                    retire(self.broadcast, session_id)
             # An agent restart discards the in-memory session leases. Do not
             # leave a previous lease advertising a relay that cannot route yet.
             for flag in self.broadcast.glob("connected.flag.*"):
                 session_id = flag.name[len("connected.flag."):]
                 if _SESSION.fullmatch(session_id) and not self._active(session_id):
                     flag.unlink(missing_ok=True)
+                    from core.python_core.session_updates import retire
+                    retire(self.broadcast, session_id)
             cutoff = time.time() - self.packet_ttl
             for directory in self.outbox.iterdir():
                 if not _SESSION.fullmatch(directory.name) or directory.is_symlink() or not directory.is_dir():
@@ -175,6 +182,9 @@ class Agent(SSHIngressAgent):
             return False
         data = packet.get_packet() if hasattr(packet, "get_packet") else packet
         session_id = data.get("session_id") if isinstance(data, dict) else None
+        from core.python_core.session_updates import forward
+        if not forward(self, data):
+            return False
         if session_id and session_id != "*":
             return self._publish(content, session_id)
         with self._spool_lock:

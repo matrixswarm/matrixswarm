@@ -1,0 +1,12 @@
+{
+  "name": "directory_reflex",
+  "universal_id": "directory-reflex",
+  "description": "Delegates signed requests from a paired local AI to explicitly approved swarm agents. Assign a reflex_pair in Registry.",
+  "groups": ["ai", "communication"],
+  "keywords": ["AI", "local", "inbox", "delegation"],
+  "constraints": [
+    {"packet_signing": {"in": true, "out": true}},
+    {"reflex_pair": null}
+  ],
+  "config": {"ui": {"agent_tree": {"emoji": "📬"}}}
+}

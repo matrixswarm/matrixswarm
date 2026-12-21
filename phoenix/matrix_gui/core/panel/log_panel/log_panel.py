@@ -86,9 +86,12 @@ class LogPanel(QPlainTextEdit):
     def line_count(self):
         return self._line_count
 
-    def set_active_token(self, token: str):
+    def set_active_token(self, token: str, *, preserve=False):
         try:
+            self._pending_lines.clear()
             self._active_token = token
+            if preserve:
+                return
             self.clear()
             self._line_count = 0
             self.line_count_changed.emit(0)

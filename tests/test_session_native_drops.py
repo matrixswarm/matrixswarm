@@ -114,6 +114,7 @@ def _layout_session_child(control, session_conn):
     from matrix_gui.core.session_window import SessionWindow
     from matrix_gui.core.startup_policy import configure_startup_policy, install_print_gate
     from matrix_gui.core.utils.session_embedding import prepare_embedded_session_window
+    from matrix_gui.modules.session.session_manager import SessionContext
 
     install_print_gate()
     configure_startup_policy(debug_output=False)
@@ -136,17 +137,24 @@ def _layout_session_child(control, session_conn):
                 callback(**kwargs)
 
     # Real panels and click handlers, with no transport or server connection.
-    window = SessionWindow("fixture", "fixture", "fixture", {"agents": []},
-                           session_conn, LocalBus(), None, None, SimpleNamespace(group={}))
+    ingress = {"name": "matrix_websocket", "universal_id": "wss-1",
+               "connection": {"channel": "payload.reception", "proto": "wss"}}
+    ctx = SessionContext(id="fixture", group={}, status={"wss-1": "connected"})
+    inbound = SimpleNamespace(set_inbound_connector=lambda agent: None)
+    outbound = SimpleNamespace(get_outbound_connection=lambda: None)
+    window = SessionWindow("fixture", "fixture", "fixture", {"agents": [ingress]},
+                           session_conn, LocalBus(), inbound, outbound, ctx)
     window._hb_timer.stop()
-    window.tree._render_tree({"name": "matrix", "universal_id": "matrix", "children": [
+    app.processEvents()  # Apply the initial channel status before delivering the tree.
+    tree = {"name": "matrix", "universal_id": "matrix", "children": [
         {"name": "matrix_https", "universal_id": "https-1",
          "config": {"ui": {"panel": ["matrix_https"]}}},
         {"name": "matrix_websocket", "universal_id": "wss-1",
          "config": {"ui": {"panel": ["matrix_websocket"]}}},
         {"name": "plain", "universal_id": "plain-1", "config": {}},
         {"name": "long_fixture_agent_name", "universal_id": "other-1", "config": {}},
-    ]})
+    ]}
+    window.tree._render_tree_safe({"verified_sender": "matrix", "content": tree})
     window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
     hwnd = prepare_embedded_session_window(window)
     window.start_pipe_timer()
@@ -169,6 +177,7 @@ def _layout_session_child(control, session_conn):
             "registered": bool(user32.GetPropW(hwnd, "OleDropTargetInterface")),
             "parent": int(parent or 0),
             "visible": window.isVisible(),
+            "live_tree": window.tree.tree.isVisible() and not window.saved.isVisible(),
         }
 
     control.send({"hwnd": hwnd, "visible_before_embedding": window.isVisible()})
@@ -322,6 +331,7 @@ class NativeSessionDropTests(unittest.TestCase):
                 self.assertEqual(session["parent"], data["parent"])
                 self.assertTrue(session["registered"], "OLE drop target must survive every layout change")
                 self.assertTrue(session["visible"])
+                self.assertTrue(session["live_tree"], "Clicks must exercise the visible live tree")
 
 
 if __name__ == "__main__":

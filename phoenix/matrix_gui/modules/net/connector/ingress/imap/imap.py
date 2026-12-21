@@ -84,6 +84,7 @@ class IMAPIngressConnector(BaseConnector):
 
         self._last_heartbeat_sent = 0.0
         self._heartbeat_counter = 0
+        self._updates_hello = None
 
         self._channel_uid = self.agent.get("universal_id") if self.agent else "imap"
 
@@ -114,7 +115,7 @@ class IMAPIngressConnector(BaseConnector):
                     self._wait_interruptibly(5)
                     return not self.stopped()
 
-            self._emit_status("connected")
+            self._emit_status("connecting" if self._updates_hello else "connected")
             self._poll_mailbox()
             if self.stopped():
                 return False
@@ -178,6 +179,10 @@ class IMAPIngressConnector(BaseConnector):
                 "count": self._heartbeat_counter,
             }
 
+            if self.deployment.get("_updates_ticket"):
+                heartbeat_packet["updates_ticket"] = self.deployment["_updates_ticket"]
+                if self._updates_hello:
+                    heartbeat_packet["updates_hello"] = self._updates_hello
             envelope = self._wrap_for_email_wire(heartbeat_packet)
             if envelope is None:
                 print("[IMAP][HEARTBEAT][DROP] Could not sign/encrypt heartbeat.")
@@ -290,6 +295,21 @@ class IMAPIngressConnector(BaseConnector):
     # ------------------------------------------------------------------
     # IMAP receive lane
     # ------------------------------------------------------------------
+    def _start_registration(self):
+        import uuid
+        if self.deployment.get("_updates_ticket"):
+            self._updates_hello = uuid.uuid4().hex
+            self._last_heartbeat_sent = 0.0
+
+    def _accept_registration(self, inner):
+        # Invoked only on this session's verified, fresh and decrypted outer mail.
+        if not self._updates_hello or inner != {"type":"updates_ready", "session_id":self._phoenix_session_id,
+                                               "challenge":self._updates_hello}:
+            return False
+        self._updates_hello = None
+        self._emit_status("connected")
+        return True
+
     def _connect_imap(self):
         creds = self._resolve_imap_creds()
         if not creds:
@@ -304,7 +324,8 @@ class IMAPIngressConnector(BaseConnector):
             )
             self._imap.login(creds["username"], creds["password"])
             self._imap.select(creds.get("folder", self.folder or "INBOX"))
-            self._emit_status("connected", creds["host"], creds["port"])
+            self._start_registration()
+            self._emit_status("connecting" if self._updates_hello else "connected", creds["host"], creds["port"])
         except Exception as e:
             print(f"[IMAP][CONNECT] Failed to connect: {e}")
             self._close_imap()
@@ -482,6 +503,9 @@ class IMAPIngressConnector(BaseConnector):
                         action = "delete"
                         continue
 
+                    if self._accept_registration(inner):
+                        action = "delete"
+                        continue
                     if not self._is_dispatcher_packet(inner):
                         print("[IMAP][DROP] Invalid dispatcher packet")
                         action = "delete"

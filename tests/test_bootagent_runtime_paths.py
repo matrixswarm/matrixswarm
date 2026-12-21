@@ -38,6 +38,62 @@ class BootAgentRuntimePathTests(unittest.TestCase):
         self.messages = []
         self.agent.log = lambda *args, **kwargs: self.messages.append(str(args[0]) if args else "")
 
+    def test_delegated_tree_publishes_catalog_before_notifying_streams(self):
+        from threading import Event
+        agent = self.agent
+        agent.running = True
+        agent._service_catalog_ready = Event()
+        agent.get_football = lambda **kw: None
+        agent.check_for_thread_poke = lambda *args, **kw: lambda: None
+        expected = ["fixture"]
+        tree = SimpleNamespace(root={"name": "root"}, _service_manager_services=expected,
+                               get_first_level_child_ids=lambda uid: [])
+        with agent._own_comm_zone("directive", create=True) as fd:
+            os.close(os.open("agent_tree.json", os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd))
+        agent.load_directive = lambda *args, **kw: tree
+        def finish(*args):
+            agent.running = False
+        with patch("core.python_core.boot_agent.interruptible_sleep", side_effect=finish):
+            agent.spawn_manager()
+        self.assertTrue(agent._service_catalog_ready.is_set())
+        self.assertEqual(agent.get_cached_service_managers(), expected)
+
+    def test_only_busy_children_get_one_early_retry(self):
+        from threading import Event
+
+        agent = self.agent
+        agent.running = True
+        agent._service_catalog_ready = Event()
+        agent.get_football = lambda **kw: None
+        agent.check_for_thread_poke = lambda *args, **kw: lambda: None
+        nodes = {uid: dict(universal_id=uid, name=uid) for uid in ("busy", "started", "locked")}
+        tree = SimpleNamespace(root={"name": "root"}, nodes=nodes,
+                               get_first_level_child_ids=lambda uid: list(nodes))
+        with agent._own_comm_zone("directive", create=True) as fd:
+            os.close(os.open("agent_tree.json", os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd))
+        agent.load_directive = lambda *args, **kw: tree
+        agent.clear_to_spawn = lambda *args: True
+        agent.ring_keychain = lambda node: {}
+        attempts, delays = [], []
+
+        def try_spawn(*, universal_id, deferred, **kwargs):
+            attempts.append(universal_id)
+            if universal_id != "started":
+                deferred.add(universal_id)
+
+        def step(_, seconds):
+            delays.append(seconds)
+            if len(delays) == 1:
+                nodes["locked"]["lifecycle_status"] = {"locked": True}
+            if len(delays) >= 3 or seconds == 15:
+                agent.running = False
+
+        agent.spawn_agent_direct = try_spawn
+        with patch("core.python_core.boot_agent.interruptible_sleep", side_effect=step):
+            agent.spawn_manager()
+        self.assertEqual(attempts, ["busy", "started", "locked", "busy"])
+        self.assertEqual(delays, [1, 3, 15])
+
     def test_heartbeat_stays_with_pinned_agent_after_path_swap(self):
         agent_dir = Path(self.agent.path_resolution["comm_path_resolved"])
         original = agent_dir.with_name("original")
@@ -130,7 +186,7 @@ class BootAgentRuntimePathTests(unittest.TestCase):
                 (original / "incoming/pk_message.json").write_text(json.dumps({"handler": "cmd_fixture", "content": {"source": "original"}}))
             else:
                 agent.running = False
-        with patch("core.python_core.boot_agent.interruptible_sleep", side_effect=sleep):
+        with patch("core.python_core.boot_agent.PacketWakeup.wait", side_effect=sleep):
             self.agent.packet_listener()
         self.assertEqual(received, ["original"])
         self.assertEqual(closed, [True])

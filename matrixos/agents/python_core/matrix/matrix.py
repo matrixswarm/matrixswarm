@@ -1295,6 +1295,22 @@ class Agent(BootAgent, ReapStatusHandlerMixin):
             payload = content.get("payload", {})
             diagnostic_request = (service_role == "hive.log_streamer"
                                   and isinstance(payload, dict) and "operation" in payload)
+            managed_logs = service_role == "hive.log_streamer" and isinstance(payload, dict) and "updates_ref" in payload
+            if managed_logs:
+                from core.python_core import session_updates as updates
+                if (set(payload) != {"session_id", "target_agent", "token", "follow", "updates_ref", "return_handler"}
+                        or payload.get("return_handler") != "agent_log_view.update"
+                        or type(payload.get("follow")) is not bool
+                        or not updates.valid_session(payload.get("token"))
+                        or not updates.valid_session(payload.get("session_id"))):
+                    return
+                mode = "live" if payload["follow"] else "once"
+                relay_role = self.tree_node.get("rpc_router_role", "hive.rpc")
+                routes = [ep.get_universal_id() for ep in self.get_nodes_by_role(relay_role)
+                          if updates.matches(self, ep.get_universal_id(), payload["session_id"], payload["updates_ref"], mode)]
+                if len(routes) != 1:
+                    return
+                payload = dict(payload, updates_relay=routes[0])
             if diagnostic_request:
                 fields = {"target_universal_id", "session_id", "token", "request_id", "operation", "runtime_id"}
                 if (set(payload) not in (fields, fields | {"agent_id"})
@@ -1312,9 +1328,9 @@ class Agent(BootAgent, ReapStatusHandlerMixin):
             # service-request log or fan out to unrelated agent instances.
             private_targeted_request = isinstance(service_role, str) and service_role.startswith(
                 ("hive.crypto_alert.", "hive.rsync_boy.", "hive.drop_vault.", "hive.log_health.",
-                 "tripwire.guard.", "plugin.guard.")
+                 "tripwire.guard.", "plugin.guard.", "hive.global_alarm.")
             ) or diagnostic_request
-            if private_targeted_request:
+            if private_targeted_request or managed_logs:
                 self.log("[SERVICE-REQ] Targeted panel request (payload withheld).")
             else:
                 self.log(f'content: {content}')
@@ -1352,6 +1368,8 @@ class Agent(BootAgent, ReapStatusHandlerMixin):
 
                 if self.pass_packet(pk, target_uid):
                     self.log(f"[SERVICE-REQ] Routed '{service_role}' → {target_uid} ({handler})")
+                    if managed_logs:
+                        break
                 else:
                     self.log(f"[SERVICE-REQ][ERROR] Delivery failed for '{service_role}' → {target_uid} ({handler})", level="ERROR")
 
@@ -1493,7 +1511,60 @@ class Agent(BootAgent, ReapStatusHandlerMixin):
             self.log("[TREE][ERROR] Failed to save agent_tree_master.", error=e)
             return False
 
-    def _broadcast_agent_tree(self):
+    def _cmd_session_updates(self, content, packet, identity=None):
+        """Every revision needs a verified controller command and a reachable return route."""
+        from core.python_core import session_updates as updates
+        from core.python_core.reap_revision import _state
+        if (not self.encryption_enabled or not isinstance(identity, IdentityObject)
+                or not identity.has_verified_identity() or not isinstance(content, dict)
+                or not updates.valid_session(content.get("session_id"))):
+            return
+        sid = content["session_id"]
+        mutex, local = _state(self)
+        with mutex:
+            if getattr(local, "context", None) is not None or not getattr(self, "_reap_committed_authorization", None):
+                return
+            role = self.tree_node.get("rpc_router_role", "hive.rpc")
+            for ep in self.get_nodes_by_role(role):
+                relay = ep.get_universal_id()
+                if sid not in self.has_fresh_broadcast_flag(relay, threshold=900):
+                    continue
+                if updates.subscribe(self, relay, content):
+                    # One signed tree is both the acknowledgement and the first view.
+                    self._broadcast_agent_tree(only_session=sid, revision=content["ref"])
+                    return
+
+    def _cmd_initial_tree(self, content, packet, identity=None):
+        """Read only. Enter via the normal authenticated Phoenix command gate."""
+        import uuid
+        from core.python_core.reap_revision import _state
+
+        if (not self.encryption_enabled or not isinstance(identity, IdentityObject)
+                or not identity.has_verified_identity() or not isinstance(content, dict)
+                or set(content) != {"session_id"}):
+            return
+        session_id = content["session_id"]
+        try:
+            if not isinstance(session_id, str) or str(uuid.UUID(session_id)) != session_id:
+                return
+        except ValueError:
+            return
+        mutex, local = _state(self)
+        with mutex:
+            if (getattr(local, "context", None) is not None
+                    or not getattr(self, "_reap_committed_authorization", None)):
+                return
+            # Accept only a presently registered destination. Never take a
+            # relay address or a key from the request. Bound repeated requests.
+            now = time.monotonic()
+            recent = {s:t for s,t in getattr(self, "_initial_trees", {}).items() if now-t < 2}
+            if session_id in recent or len(recent) >= 32:
+                return
+            self._initial_trees = recent
+            recent[session_id] = now
+            self._broadcast_agent_tree(only_session=session_id)
+
+    def _broadcast_agent_tree(self, *, only_session=None, revision=None):
         """Publish an outbound tree only after the lifecycle commit."""
         alert_role = self.tree_node.get("rpc_router_role", "hive.rpc")
         if alert_role:
@@ -1505,9 +1576,18 @@ class Agent(BootAgent, ReapStatusHandlerMixin):
 
             for ep in self.get_nodes_by_role(alert_role):
                 relay_uid = ep.get_universal_id()
-                alive_sessions = self.has_fresh_broadcast_flag(relay_uid)
+                from core.python_core import session_updates as updates
+                alive_sessions = self.has_fresh_broadcast_flag(relay_uid, threshold=900)
 
                 for sess in alive_sessions:
+                    if only_session is not None and sess != only_session:
+                        continue
+                    route = updates.current(self, relay_uid, sess)
+                    if revision is not None:
+                        if not route or route.get("ref") != revision:
+                            continue
+                    elif route is not None and (only_session is not None or route.get("mode") != "live"):
+                        continue
                     data = {
                         "handler": "agent_tree_master.update",
                         "session_id": sess,
@@ -1515,6 +1595,10 @@ class Agent(BootAgent, ReapStatusHandlerMixin):
                         "content": outbound_tree,
                     }
 
+                    if route:
+                        data["updates_ref"] = route["ref"]
+                        data["updates_mode"] = route["mode"]
+                        data["requested"] = revision is not None
                     sealed = encrypt_with_ephemeral_aes(data, remote_pub_pem)
 
                     content = {
@@ -1531,8 +1615,11 @@ class Agent(BootAgent, ReapStatusHandlerMixin):
                         "session_id": sess,
                         "content": content,
                     })
+                    if route:
+                        pk1.set_payload_item("updates_ref", route["ref"])
                     self.pass_packet(pk1, relay_uid)
-
+                    if only_session is not None:
+                        return
 
     def _strip_sensitive_fields(self, value):
         """Remove locally declared sensitive siblings from an outbound copy."""
@@ -1574,7 +1661,7 @@ class Agent(BootAgent, ReapStatusHandlerMixin):
             timeout=time_delta_timeout, threshold=flip_threshold, window=flip_window,
         )
         role = self.tree_node.get("rpc_router_role", "hive.rpc")
-        live = any(self.has_fresh_broadcast_flag(ep.get_universal_id())
+        live = any(self.has_fresh_broadcast_flag(ep.get_universal_id(), threshold=900)
                    for ep in self.get_nodes_by_role(role))
         if not self.save_agent_tree_master(push_tree_home=live):
             raise RuntimeError("Agent status could not be saved")
@@ -1609,7 +1696,10 @@ class Agent(BootAgent, ReapStatusHandlerMixin):
                 continue
 
             fpath = os.path.join(base, fname)
-            age = now - os.path.getmtime(fpath)
+            try:
+                age = now - os.path.getmtime(fpath)
+            except FileNotFoundError:
+                continue
             if age < threshold:
                 sid = fname.replace("connected.flag.", "")
                 alive_sessions.append(sid)

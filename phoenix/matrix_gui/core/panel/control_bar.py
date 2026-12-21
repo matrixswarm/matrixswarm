@@ -8,7 +8,6 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QToolBar,
     QToolButton,
-    QVBoxLayout,
     QWidget,
 )
 from PyQt6.QtCore import Qt, QSize
@@ -27,13 +26,7 @@ class PanelButton:
 
 
 class ControlBar(QWidget):
-    """Phoenix's session-scoped command deck.
-
-    The application toolbar above this widget owns deployment-wide work. This
-    deck owns the live session: its selected target, agent operations, route,
-    and view controls. Contextual panel actions live on the smaller rail below
-    it and never leak back into the cockpit view.
-    """
+    """Single-row session controls. Agent selection never adds a toolbar row."""
 
     def __init__(self, session_window):
         super().__init__(session_window)
@@ -44,6 +37,7 @@ class ControlBar(QWidget):
             self._selected_label = "Select an agent"
             self._selected_status = None
             self.setObjectName("PhoenixControlDeck")
+            self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
             self.setFont(QFont("Segoe UI", 9))
 
             self.setStyleSheet(
@@ -60,11 +54,20 @@ class ControlBar(QWidget):
                     margin: 0;
                     padding: 4px 8px;
                 }
-                QLabel#ControlContextLabel {
-                    color: #9099aa;
-                    font-size: 8pt;
-                    font-family: "Segoe UI Semibold";
-                    padding: 3px 7px;
+                QToolButton#ControlDeckButton[panelSlot="true"] {
+                    background: #15302f;
+                    border-color: #277161;
+                    color: #95f7de;
+                }
+                QToolButton#ControlDeckButton[panelSlot="true"]:disabled {
+                    background: #14181c;
+                    border-color: #272d33;
+                    color: #8a94a1;
+                }
+                QToolButton#ControlDeckButton[panelSlot="true"]:enabled:hover,
+                QToolButton#ControlDeckButton[panelSlot="true"]:enabled:focus {
+                    background: #1c4641;
+                    border-color: #54dec0;
                 }
                 QToolButton#ControlDeckButton, QMenu {
                     font-family: "Segoe UI", "Noto Sans", sans-serif;
@@ -122,29 +125,10 @@ class ControlBar(QWidget):
                 """.replace("DROPDOWN_ICON", (ICONS / "drop_down.svg").as_posix())
             )
 
-            self.layout = QVBoxLayout(self)
-            self.layout.setContentsMargins(5, 4, 5, 2)
-            self.layout.setSpacing(2)
-
-            self.top_row = QHBoxLayout()
-            self.top_row.setContentsMargins(1, 0, 1, 0)
+            self.top_row = QHBoxLayout(self)
+            self.top_row.setContentsMargins(6, 4, 6, 3)
             self.top_row.setSpacing(2)
-            self.layout.addLayout(self.top_row)
-
-            self.secondary_row = QHBoxLayout()
-            self.secondary_row.setContentsMargins(2, 0, 2, 1)
-            self.secondary_row.setSpacing(2)
-            self.secondary_row.setAlignment(Qt.AlignmentFlag.AlignLeft)
-            self.layout.addLayout(self.secondary_row)
-
-            self.context_label = QLabel("CONTEXT  /  Cockpit")
-            self.context_label.setObjectName("ControlContextLabel")
-            self.context_label._is_persistent = True
-            self.secondary_row.addWidget(self.context_label)
-            self._secondary_visible = False
-
             self._build_default_buttons()
-            self.hide_secondary_row()
 
             session_window.addToolBar(
                 Qt.ToolBarArea.TopToolBarArea,
@@ -219,29 +203,58 @@ class ControlBar(QWidget):
     def clear_buttons(self):
         self._clear_layout(self.top_row)
 
-    def clear_secondary_buttons(self):
-        """Clear contextual actions while retaining the breadcrumb label."""
-        keepers = []
-        while self.secondary_row.count():
-            item = self.secondary_row.takeAt(0)
-            widget = item.widget()
-            if widget and getattr(widget, "_is_persistent", False):
-                keepers.append(widget)
-            elif widget:
-                widget.deleteLater()
+    def set_panel_actions(self, actions):
+        """Replace the prior agent's complete action set, including its popup."""
+        self._panel_actions = tuple(actions)
+        self.set_panel_open(False)
 
-        for keeper in keepers:
-            self.secondary_row.addWidget(keeper)
+    def set_panel_open(self, opened):
+        """The return button occupies the same slot as the panel launcher."""
+        btn = self.panel_btn
+        self._prefix_btn = btn if opened else None
+        previous = btn.menu()
+        if previous is not None:
+            btn.setMenu(None)
+            previous.close()
+            previous.deleteLater()
 
-    def remove_prefix_button(self):
-        if getattr(self, "_prefix_btn", None):
-            self.secondary_row.removeWidget(self._prefix_btn)
-            self._prefix_btn.deleteLater()
-            self._prefix_btn = None
+        btn.setPopupMode(QToolButton.ToolButtonPopupMode.DelayedPopup)
+        actions = self._panel_actions
+        if opened:
+            label, hint = "‹  Cockpit", "Return to the agent tree"
+        elif not actions:
+            label = "Agent panel"
+            hint = ("No panel for this agent" if self._selected_uid else
+                    "Select an agent with a custom panel")
+        elif len(actions) == 1:
+            label = "Open panel"
+            hint = f"Open {actions[0].text} for {self._selected_label}"
+        else:
+            label = f"Panels ({len(actions)})"
+            hint = f"Choose a panel for {self._selected_label}"
+            menu = QMenu(btn)
+            for action in actions:
+                menu.addAction(action.text).triggered.connect(
+                    lambda _checked=False, item=action: self._open_panel(item)
+                )
+            btn.setMenu(menu)
+            btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
 
-    def set_context(self, text="Cockpit"):
-        self.context_label.setText(f"CONTEXT  /  {text}")
-        self.context_label.setToolTip(text)
+        btn.setEnabled(opened or bool(actions))
+        btn.setText(btn.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, btn.width() - 32))
+        btn.setToolTip(hint)
+        btn.setStatusTip(hint)
+        btn.setAccessibleName(hint)
+
+    def _open_panel(self, action=None):
+        if self._prefix_btn is not None:
+            if action is None:
+                self.session_window.show_default_panel()
+            return
+        if action is None and len(self._panel_actions) == 1:
+            action = self._panel_actions[0]
+        if action is not None and action in self._panel_actions:
+            action.handler()
 
     def set_selected_agent(self, node):
         """Reflect the latest tree selection without owning tree state."""
@@ -257,6 +270,7 @@ class ControlBar(QWidget):
             self._selected_label = str(label)
             self._selected_status = status
             self._update_target_badge()
+            self.set_panel_actions(())
         except Exception as e:
             emit_gui_exception_log("control_bar.set_selected_agent", e)
 
@@ -286,49 +300,14 @@ class ControlBar(QWidget):
         except Exception as e:
             emit_gui_exception_log("control_bar.refresh_toggle_states", e)
 
-    def add_secondary_buttons(self, panel_buttons):
-        """Add contextual actions using the same quiet deck styling."""
-        for pb in panel_buttons:
-            if isinstance(pb, QToolButton):
-                pb.setObjectName("ControlDeckButton")
-                pb.setAutoRaise(True)
-                self.secondary_row.addWidget(pb)
-                continue
-
-            text = getattr(pb, "text", "")
-            handler = getattr(pb, "handler", None)
-            # Legacy custom-panel emoji stay out of the shared control deck.
-            btn = self._make_button("", text, handler)
-            self.secondary_row.addWidget(btn)
-        self.show_secondary_row()
-
-    def hide_secondary_row(self):
-        self._secondary_visible = False
-        for index in range(self.secondary_row.count()):
-            item = self.secondary_row.itemAt(index)
-            if item and item.widget():
-                item.widget().hide()
-        self.secondary_row.setSpacing(0)
-
-    def show_secondary_row(self):
-        self._secondary_visible = True
-        for index in range(self.secondary_row.count()):
-            item = self.secondary_row.itemAt(index)
-            if item and item.widget():
-                item.widget().show()
-        self.secondary_row.setSpacing(2)
-
     def reset_to_default(self):
         self.clear_buttons()
         self._build_default_buttons()
-        self.remove_prefix_button()
-        self.clear_secondary_buttons()
-        self.set_context("Cockpit")
-        self.hide_secondary_row()
 
     def _as_toolbar_proxy(self):
         proxy = QToolBar("Phoenix Session Controls")
         proxy.setObjectName("PhoenixSessionControls")
+        proxy.setStyleSheet("QToolBar#PhoenixSessionControls { background: #0d0d0f; border: none; }")
         proxy.setMovable(False)
         proxy.setFloatable(False)
         proxy.addWidget(self)
@@ -356,11 +335,22 @@ class ControlBar(QWidget):
         self.target_badge.setObjectName("ControlTargetBadge")
         self.target_badge.setTextFormat(Qt.TextFormat.PlainText)
         self.target_badge.setAccessibleName("Selected agent")
-        self.target_badge.setMaximumWidth(280)
         self.target_badge.ensurePolished()
+        badge_width = self.target_badge.fontMetrics().horizontalAdvance("matrix_websocket") + 30
+        self.target_badge.setFixedWidth(badge_width)
         self._update_target_badge()
         self.target_badge.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.top_row.addWidget(self.target_badge)
+        self.top_row.addSpacing(4)
+
+        self.panel_btn = self._make_button("", "Agent panel", self._open_panel)
+        self.panel_btn.setProperty("panelSlot", True)
+        self.top_row.addWidget(self.panel_btn)
+        self.panel_btn.ensurePolished()
+        metrics = self.panel_btn.fontMetrics()
+        self.panel_btn.setFixedWidth(metrics.horizontalAdvance("Open panel") + 45)
+        self.panel_btn.setFixedHeight(self.panel_btn.sizeHint().height())
+        self.set_panel_actions(())
         self._add_divider()
 
         self.threads_btn = self._make_toggle_button(
@@ -397,11 +387,3 @@ class ControlBar(QWidget):
             ],
             "Destroy remote universe…", lambda: session._launch_universe_teardown(),
         )
-
-    def add_prefix_button(self, icon="‹", text="Cockpit", handler=None):
-        if not handler:
-            return
-        self.remove_prefix_button()
-        self._prefix_btn = self._make_button(icon, text, handler, "Return to the cockpit.")
-        self._prefix_btn._is_persistent = True
-        self.secondary_row.insertWidget(0, self._prefix_btn)

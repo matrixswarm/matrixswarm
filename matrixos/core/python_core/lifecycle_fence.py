@@ -24,6 +24,10 @@ class LifecycleError(RuntimeError):
     pass
 
 
+class LifecycleBusy(LifecycleError):
+    """A concurrent lifecycle operation currently holds the exclusive lock."""
+
+
 class LifecycleFence:
     def __init__(self, base, universe, *, _owner_uid=0):
         if not isinstance(universe, str) or not _UNIVERSE.fullmatch(universe):
@@ -147,7 +151,7 @@ class LifecycleFence:
             try:
                 fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise LifecycleError("Universe lifecycle operation is in progress") from exc
+                raise LifecycleBusy("Universe lifecycle operation is in progress") from exc
             self.fd, self._exclusive = fd, False
             self._validate_active(expected_generation)
             yield self

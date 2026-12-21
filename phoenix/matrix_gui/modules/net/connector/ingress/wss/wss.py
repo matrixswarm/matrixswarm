@@ -1,6 +1,6 @@
 # Authored by Daniel F MacDonald and ChatGPT-5
 import ssl, json, time, socket, uuid
-from websocket import create_connection
+from websocket import ABNF, WebSocketException, create_connection
 from Crypto.PublicKey import RSA
 
 from websocket._exceptions import WebSocketTimeoutException, WebSocketBadStatusException
@@ -15,6 +15,8 @@ from matrix_gui.modules.net.connector.interfaces.base_connector import BaseConne
 
 HELLO_PROTOCOL = "matrixswarm.hello.v2"
 HELLO_MAX_BYTES = 16384
+IDLE_PING_SECONDS = 20
+PONG_TIMEOUT_SECONDS = 15
 
 class WSSTrustError(ConnectionError):
     """A terminal peer-identity failure, distinct from a temporary outage."""
@@ -116,6 +118,8 @@ def _establish_connection(host, port, agent, deployment, session_id, timeout=5):
         }
         priv_pem = deployment.get("certs", {}).get(agent.get("universal_id"), {}).get("signing", {}).get("remote_privkey")
         priv_key = RSA.import_key(priv_pem.encode())
+        if deployment.get("_updates_ticket"):
+            hello["updates_ticket"] = deployment["_updates_ticket"]
         hello["sig"] = crypto_utils.sign_data(hello, priv_key)
         ws.send(json.dumps(hello))
 
@@ -132,7 +136,7 @@ def _establish_connection(host, port, agent, deployment, session_id, timeout=5):
                 or receipt.get("session_id") != session_id
                 or receipt.get("challenge") != token):
             raise WSSTrustError("Invalid WSS hello receipt")
-        ws.settimeout(60)
+        ws.settimeout(IDLE_PING_SECONDS)
         return ws
 
     except Exception as e:
@@ -167,8 +171,11 @@ class WSSConnector(BaseConnector):
 
     Attributes:
         _websocket (websocket.WebSocket): Active WebSocket instance or None.
-        _last_pong (float): Timestamp of the last successful receive or ping.
+        _probe: Outstanding ping payload and monotonic reply deadline, if any.
     """
+
+    # The socket blocks until the next frame or idle deadline.
+    success_interval = 0.0
 
     def __init__(self, shared=None):
         """
@@ -180,7 +187,7 @@ class WSSConnector(BaseConnector):
         """
         super().__init__(shared=shared)
         self._websocket = None
-        self._last_pong = 0
+        self._probe = None
 
 
     # ----------------------------- main loop ---------------------------
@@ -189,9 +196,9 @@ class WSSConnector(BaseConnector):
         Perform one receive-and-dispatch cycle with heartbeat management.
 
         - Connect if socket is missing or stale.
-        - Receive a message, update pong timestamp, emit inbound event.
+        - Dispatch application messages separately from control frames.
         - Handle socket errors, timeouts, and ghost sockets.
-        - Sleep briefly to pace the loop.
+        - Probe quiet sockets without requesting a tree or a log update.
         """
         continue_loop = False
         try:
@@ -204,14 +211,11 @@ class WSSConnector(BaseConnector):
 
             else:
 
+                msg = self._receive(self._websocket)
+                if msg is None:
+                    return True  # Transport control only.
+
                 self._emit_status("connected")
-                msg = self._websocket.recv()
-
-                # Handle Windows ghost sockets (recv() returns None or empty)
-                if not msg:
-                    print("[WSSConnector] ⚠️ Empty recv() — treating as dead socket.")
-                    raise ConnectionError("socket silent/dead")
-
                 ConnectorBus.get(self.session_id).emit(
                     "inbound.raw",
                     session_id=self.session_id,
@@ -221,12 +225,11 @@ class WSSConnector(BaseConnector):
                     ts=time.time(),
                 )
 
-                self._keep_alive()
                 continue_loop=True
 
         except (socket.timeout, TimeoutError, WebSocketTimeoutException) as e:
             emit_gui_exception_log(f"[WSSConnector] 💀 Socket timeout ({type(e).__name__})", e)
-        except (ConnectionResetError, ConnectionAbortedError, ConnectionError, OSError) as e:
+        except (OSError, WebSocketException) as e:
             emit_gui_exception_log(f"[WSSConnector] 💀 Socket failure detected ({type(e).__name__})", e)
 
         return continue_loop
@@ -259,16 +262,42 @@ class WSSConnector(BaseConnector):
             self._emit_status("disconnected")
             time.sleep(5)
 
-    def _keep_alive(self):
-        try:
-            if self._last_pong:
-                lp = time.time() -self._last_pong
-                print(f"last ping {lp} seconds ago")
-            self._last_pong = time.time()
+    def _receive(self, ws):
+        """Use the existing reader for pongs so it never competes with alerts."""
+        while True:
+            if self._probe is not None:
+                remaining = self._probe[1] - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("WebSocket pong overdue")
+                ws.settimeout(remaining)
+            try:
+                # websocket-client automatically answers incoming PING frames.
+                opcode, data = ws.recv_data(control_frame=True)
+            except (TimeoutError, WebSocketTimeoutException) as exc:
+                if self._probe is not None:
+                    raise TimeoutError("WebSocket pong overdue") from exc
+                if self.stopped() or ws is not self._websocket:
+                    raise ConnectionError("WebSocket stopped") from exc
+                payload = uuid.uuid4().bytes
+                ws.ping(payload)
+                self._probe = (payload, time.monotonic() + PONG_TIMEOUT_SECONDS)
+                continue
 
-        except Exception as e:
-            print(f"[WSSConnector] 💀 keep-alive failed: {e}")
-            raise ConnectionError("no pong")
+            if self._probe is not None and time.monotonic() >= self._probe[1]:
+                raise TimeoutError("WebSocket pong overdue")
+            if opcode == ABNF.OPCODE_PONG:
+                if self._probe is not None and data == self._probe[0]:
+                    self._probe = None
+                    ws.settimeout(IDLE_PING_SECONDS)
+                return None
+            if opcode == ABNF.OPCODE_PING:
+                return None
+            if opcode not in (ABNF.OPCODE_TEXT, ABNF.OPCODE_BINARY) or not data:
+                raise ConnectionError("WebSocket closed or empty frame")
+            # Never let application traffic extend an outstanding pong deadline.
+            if opcode == ABNF.OPCODE_TEXT and isinstance(data, bytes):
+                return data.decode("utf-8")
+            return data
 
     def _close_socket(self):
         """
@@ -280,6 +309,7 @@ class WSSConnector(BaseConnector):
         except Exception:
             pass
         self._websocket = None
+        self._probe = None
 
     # ----------------------------- abstract impls ----------------------
     def send(self, packet: Packet, timeout=10):
