@@ -1,5 +1,26 @@
 # Phoenix reliability sweep, test terminal and safer Railgun deployment
 
+## December 21, 2026 — Session updates and offline alerts
+
+- Choose **Live (classic)** for an older MatrixOS deployment. The new **Live**
+  and **On demand** controls require updated Phoenix and MatrixOS agents.
+  Each session has its own setting. On demand requests one verified tree at
+  connection. Use **Refresh tree** and **Read logs once** for another snapshot.
+  After a reconnect, refresh the tree manually. Authorized alerts still arrive
+  in either mode while connected. An unconfirmed mode needs a retry.
+- Use **Saved tree** in normal mode to open a deployment without connecting.
+  Select the original Telegram, Discord or email relay and choose **Decrypt
+  saved alert**. This requires the original deployment credentials. An older
+  vault can show a flat list. Offline views do not report current agent health.
+- Switching between agents keeps the tree in place. Quiet WebSockets use
+  ping and pong frames. MatrixOS wakes on completed inbox writes and falls
+  back to timed directory checks where filesystem notifications are unavailable.
+- Log Streamer waits for its first service catalog. Heartbeat inspection retries
+  one atomic replacement. Global Alarm requests go only to the selected agent.
+  The email relay admits messages in order and logs rejected overflow.
+- Existing Tripwire workspaces can add the MatrixOS core and agents folders
+  from Watch Paths. This does not request extra grants or enable quarantine.
+
 ## October 6, 2026 — Log monitoring and Windows session embedding
 
 - Add a signed, read-only Log Monitor panel for Log Health, with bounded

@@ -972,7 +972,7 @@ class DropVault(PhoenixPanelInterface):
                     self._failed("Retry could not be sent. Check now before retrying an upload.")
             else:
                 self._failed("No acknowledgement. Check now to confirm server state; do not assume the upload failed or succeeded.")
-        elif self.poll.isChecked() and self._idle() and time.monotonic()-self._last_poll >= 60:
+        elif self.automatic_updates() and self.poll.isChecked() and self._idle() and time.monotonic()-self._last_poll >= 60:
             self._refresh(self.page_before, background=True)
 
     def _connect_signals(self):
@@ -987,6 +987,9 @@ class DropVault(PhoenixPanelInterface):
             self._signals_connected = False
 
     def _on_show(self):
+        self.poll.setEnabled(self.automatic_updates())
+        if not self.automatic_updates():
+            self.poll.setChecked(False)
         self.timer.start()
         self._refresh()
 

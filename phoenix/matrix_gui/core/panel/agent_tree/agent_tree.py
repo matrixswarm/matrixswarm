@@ -2,13 +2,15 @@
 import uuid, time, hashlib, json, datetime, platform
 from matrix_gui.core.emit_gui_exception_log import emit_gui_exception_log
 from matrix_gui.core.class_lib.packet_delivery.packet.standard.command.packet import Packet
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QMenu
 from collections import deque
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QSizePolicy, QHeaderView, QTreeWidget, QTreeWidgetItem, QLabel
 
 class PhoenixAgentTree(QWidget):
+    verified_tree = pyqtSignal()
+    active = False
     def __init__(self, session_id, vault_data=None, bus=None, conn=None, deployment=None, parent=None):
         super().__init__(parent)
         try:
@@ -91,41 +93,39 @@ class PhoenixAgentTree(QWidget):
             if not uid or not self.bus:
                 return
 
-            token = str(uuid.uuid4())
-            self.active_log_token = token
-            #self.detail_panel.set_agent_data(node)
-
-            pk = Packet()
-            pk.set_data({
-                "handler": "cmd_service_request",
-                "ts": time.time(),
-                "content": {
-                    "service": "hive.log_streamer",
-                    "payload": {
-                        "target_agent": uid,
-                        "session_id": self.session_id,
-                        "token": token,
-                        "follow": True,
-                        "return_handler": "agent_log_view.update"
-                    }
-                }
-            })
-
             ui_cfg = node.get("config", {}).get("ui", {})
             panels = ui_cfg.get("panel", [])
-
             self.bus.emit("gui.agent.selected", session_id=self.session_id, node=node, panels=panels)
-            self.bus.emit("gui.log.token.updated", session_id=self.session_id, token=token, agent_title=node.get("name", uid))
-            self.bus.emit("outbound.message", session_id=self.session_id, channel="outgoing.command", packet=pk)
-
-            print(f"[AGENT_TREE] 🔍 Sent fetch_logs for agent {uid} with token={token}")
+            controller = getattr(self, "updates", None)
+            if controller and controller.ticket:
+                controller.select(uid)
+                if not controller.ready or controller.mode == "once":
+                    self.active_log_token = None
+                    self.bus.emit("gui.log.token.updated", session_id=self.session_id, token=None,
+                                  agent_title=node.get("name", uid))
+                    return
+            self.request_logs(uid, True)
 
         except Exception as e:
             emit_gui_exception_log("PhoenixAgentTree._on_tree_item_clicked", e)
 
+    def request_logs(self, uid, follow, token=None):
+        token = token or str(uuid.uuid4())
+        self.active_log_token = token
+        fields = {"target_agent":uid, "session_id":self.session_id, "token":token,
+                  "follow":follow, "return_handler":"agent_log_view.update"}
+        controller = getattr(self, "updates", None)
+        if controller and controller.ticket:
+            fields["updates_ref"] = controller.ref
+        pk = Packet()
+        pk.set_data({"handler":"cmd_service_request","ts":time.time(),
+                     "content":{"service":"hive.log_streamer","payload":fields}})
+        self.bus.emit("gui.log.token.updated", session_id=self.session_id, token=token, agent_title=uid)
+        self.bus.emit("outbound.message", session_id=self.session_id, channel="outgoing.command", packet=pk)
+
     def _handle_tree_update(self, payload, **_):
         try:
-            if self._render_pending:
+            if not self.active or self._render_pending:
                 return
             self._update_queue.clear()
             self._update_queue.append(payload)
@@ -147,7 +147,9 @@ class PhoenixAgentTree(QWidget):
     def _render_safe(self, content):
 
         try:
-            self._render_tree_safe(content)
+            policy = getattr(self, "updates", None)
+            if self.active and (not policy or policy.accepts(content)):
+                self._render_tree_safe(content)
         finally:
             self._render_pending = False
 
@@ -162,11 +164,14 @@ class PhoenixAgentTree(QWidget):
 
             # --- normal rebuild ---
             content = payload.get("content", {})
-            if isinstance(content, dict):
-                self._rendered_tree_root = content
+            if not isinstance(content, dict) or not payload.get("verified_sender") or content.get("universal_id") != payload["verified_sender"]:
+                return
+            self._rendered_tree_root = content
             self._last_tree_update_ts = time.time()
             self._render_tree(content)
             self._update_status_label()
+            if self.tree.topLevelItemCount():
+                self.verified_tree.emit()
 
             # --- restore selection after event loop flush ---
             if selected_uid:
@@ -198,7 +203,8 @@ class PhoenixAgentTree(QWidget):
         try:
             ts = self._last_tree_update_ts or time.time()
             time_str = datetime.datetime.fromtimestamp(ts).strftime("%H:%M:%S")
-            self.status_label.setText(f"Updated at {time_str}")
+            title = "Snapshot" if getattr(getattr(self, "updates", None), "mode", None) == "once" else "Live"
+            self.status_label.setText(f"{title} · Verified at {time_str}")
         except Exception as e:
             emit_gui_exception_log("PhoenixAgentTree._update_status_label", e)
 

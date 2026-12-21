@@ -90,6 +90,13 @@ class ListEditorDialog(QDialog):
             load.setToolTip("Replace grant_read selections from a text file, one directory per line.")
             load.clicked.connect(self._import_read_grants)
             btn_row.addWidget(load)
+            self.add_matrix_paths = QPushButton("Add MatrixOS paths")
+            self.add_matrix_paths.setToolTip(
+                "Add missing recursive watches for /matrix/core and /matrix/agents. "
+                "Existing rows and permissions stay unchanged."
+            )
+            self.add_matrix_paths.clicked.connect(self._add_matrix_paths)
+            btn_row.addWidget(self.add_matrix_paths)
 
         # Save / Cancel
         self.buttons = QDialogButtonBox(
@@ -112,6 +119,25 @@ class ListEditorDialog(QDialog):
     def _show_path(self, item):
         if item is not None and item.column() == 0 and item.toolTip() != item.text():
             item.setToolTip(item.text())
+
+    def _add_matrix_paths(self):
+        # Compare Linux paths on any Phoenix host. Do not resolve symlinks
+        # or reinterpret an existing row's choices on the remote machine.
+        present = {row["path"].rstrip("/") for row in self.get_data()}
+        last_added = None
+        for path in ("/matrix/core", "/matrix/agents"):
+            if path in present:
+                continue
+            i = self.table.rowCount()
+            self._add_row()
+            self.table.setItem(i, 0, QTableWidgetItem(path))
+            for field in ("recursive", "watch_dirs", "watch_files"):
+                self.table.cellWidget(i, self.columns.index(field)).setChecked(True)
+            self.table.cellWidget(i, self.columns.index("grant_read")).setChecked(False)
+            last_added = i
+        if last_added is not None:
+            self.table.setCurrentCell(last_added, 0)
+            self.table.scrollToBottom()
 
     def _import_read_grants(self):
         from matrix_gui.modules.railgun.remote_shell import validate_quarantine_root

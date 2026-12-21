@@ -179,6 +179,9 @@ class BaseConnector(ABC):
         """
         raise NotImplementedError(f"{self.__class__.__name__} must implement run_once()")
 
+    # Polling connectors need pacing. Blocking readers already wait for input.
+    success_interval = 1.0
+
     def run_loop(self):
         """
         Persistent socket or repeating task behavior. Override for WSS connectors.
@@ -190,7 +193,8 @@ class BaseConnector(ABC):
                 continue_loop=self.loop_tick()
                 if(continue_loop):
                     self.heartbeat()
-                    time.sleep(1)
+                    if self.success_interval:
+                        time.sleep(self.success_interval)
 
             except Exception as e:
                 continue_loop=False

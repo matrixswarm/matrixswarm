@@ -39,6 +39,7 @@ def mint_deployment_metadata(
             agents_out.append({
                 "universal_id": uid,
                 "name": wrapper.name(),
+                "children": [ch["universal_id"] for ch in (node.get("children") or []) if ch.get("universal_id")],
                 "serial": wrapper.get_serial(),
                 "security-tag": wrapper.get_security_tag() or node.get("security-tag"),
                 "connection": {

@@ -378,7 +378,7 @@ class GlobalAlarm(PhoenixPanelInterface):
             self.status.setText("No acknowledgment. Draft preserved; reload to confirm what was saved.")
         if self._clock_pending and now - self._clock_pending[1] > 20:
             self._clock_pending = None
-        if self._signals_connected and not self._clock_pending and now >= self._next_clock_refresh:
+        if self.automatic_updates() and self._signals_connected and not self._clock_pending and now >= self._next_clock_refresh:
             self._request_clock()
         self._render_clock(now)
 

@@ -56,7 +56,7 @@ class Agent(BootAgent):
     def __init__(self):
         super().__init__()
         try:
-            self.AGENT_VERSION = "1.3.1"
+            self.AGENT_VERSION = "1.3.2"
             cfg = self.tree_node.get("config", {})
 
             self.interval = int(cfg.get("interval", 2))     # seconds between polls
@@ -185,6 +185,62 @@ class Agent(BootAgent):
         if not delivered:
             self.log(f"[AI-DIAGNOSTIC][REPLY_DELIVERY_FAILED] operation={request['operation']}", level="ERROR")
 
+    def _render_lines(self, new_lines, stream):
+        rendered = []
+        for line in new_lines:
+            candidate = line.strip()
+            try:
+                # Older encrypted deployments can contain one
+                # plaintext structured boot record written before
+                # the logger key was armed. Accept and redact that
+                # valid JSON directly; ciphertext still takes the
+                # authenticated decrypt path, and corrupt content is
+                # still surfaced as malformed below.
+                try:
+                    entry = json.loads(candidate)
+                except json.JSONDecodeError:
+                    if self.key_bytes:
+                        candidate = Logger.decrypt_log_line(
+                            candidate, self.key_bytes
+                        )
+                    entry = json.loads(candidate)
+                safe_entry = Logger.redact_structure(entry)
+                rendered.append(Logger.render_log_line(safe_entry))
+            except Exception:
+                rendered.append(f"[MALFORMED] {candidate}")
+
+        # Structured redaction above protects normal Logger
+        # entries. This second pass covers renderer output and
+        # malformed/free-form lines without touching agent logs on
+        # disk.
+        rendered = self._redact_log_lines(rendered, stream)
+
+        return rendered
+
+    def _read_once(self, sess, token, target, ref):
+        """One bounded, current-boot response, including empty and unavailable results."""
+        from pathlib import Path
+        from core.python_core.live_diagnostics import session_snapshot
+        comm = self.path_resolution["comm_path"]
+        lines = []
+        outcome = "unavailable"
+        try:
+            doc = session_snapshot(comm, "logs", Path(comm).parent.name, target)
+            if doc["state"] == "readable":
+                raw = base64.b64decode(doc["tail"], validate=True).decode("utf-8", errors="replace")
+                rendered = self._render_lines(raw.splitlines(), {})
+                lines = rendered[-100:]
+                outcome = "partial" if doc["truncated"] or len(rendered)>100 else ("ok" if lines else "empty")
+                while lines and len(json.dumps(lines).encode()) > 48000:
+                    lines.pop(0)
+                    outcome = "partial"
+        except Exception:
+            self.log("[LOG] Bounded snapshot unavailable", level="WARNING")
+        self.crypto_reply(response_handler="agent_log_view.update",
+            payload={"universal_id":target, "session_id":sess, "token":token, "lines":lines,
+                     "timestamp":int(time.time()), "updates_ref":ref, "snapshot":outcome},
+            session_id=sess, token=token, rpc_role=self.rpc_role, quiet=True)
+
     def cmd_stream_log(self, content, packet, identity: IdentityObject = None):
         """Start streaming logs for a session with canonical field names."""
         if isinstance(content, dict) and "operation" in content:
@@ -204,6 +260,23 @@ class Agent(BootAgent):
         if missing:
             self.log(f"❌ Missing required stream_log fields: {', '.join(missing)}. "
                      f"Got keys={list(content.keys())}")
+            return
+
+        from core.python_core import session_updates as updates
+        ref = content.get("updates_ref")
+        relay = content.get("updates_relay")
+        if ref is not None:
+            if (not isinstance(identity, IdentityObject) or not identity.has_verified_identity()
+                    or identity.get_sender_uid() != self.get_matrix_universal_id()
+                    or not isinstance(relay, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", relay)
+                    or not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", target)
+                    or not updates.matches(self, relay, sess, ref, "live" if follow else "once")):
+                return
+            if not follow:
+                self.cmd_stop_stream_log({"session_id":sess}, packet)
+                return self._read_once(sess, token, target, ref)
+        elif any(updates.current(self, ep.get_universal_id(), sess) is not None
+                 for ep in self.get_nodes_by_role(self.rpc_role)):
             return
 
         log_path = os.path.join(
@@ -229,7 +302,7 @@ class Agent(BootAgent):
         )
         return_handler = content.get("return_handler", "agent_log_view.update")
         self.active_streams[sess] = {
-            "thread": t,
+            "thread": t, "updates_ref": ref, "updates_relay": relay,
             "stop": stop_flag,
             "token": token,
             "return_handler": return_handler,
@@ -259,14 +332,33 @@ class Agent(BootAgent):
         h = hashlib.sha256(blob).hexdigest()
         return h[:12]  # shorten for readability
 
+    def _wait_for_catalog(self, stop_flag, timeout=15.0):
+        """A first log request can beat the local tree. Never bypass relay checks."""
+        ready = self._service_catalog_ready
+        if not ready.is_set():
+            self.log("[STREAM] Waiting for the initial service catalog.")
+        deadline = time.monotonic() + timeout
+        while self.running and not stop_flag.is_set():
+            if ready.is_set():
+                return True
+            left = deadline - time.monotonic()
+            if left <= 0:
+                self.log("[STREAM] Initial service catalog timed out.", level="WARNING")
+                return False
+            ready.wait(min(left, 0.2))
+        return False
+
     def _stream_loop(self, sess, token, target, start_line, follow, stop_flag):
 
         offset = start_line
         last_inode = None
+        f = None
 
         try:
+            if not self._wait_for_catalog(stop_flag):
+                return
             stream = self.active_streams.get(sess)
-            if not stream:
+            if not stream or stream.get("stop") is not stop_flag:
                 return
 
             log_path = stream.get("log_path")
@@ -288,6 +380,12 @@ class Agent(BootAgent):
                     self.log(f"[STREAM] 🚪 Session {sess} gone, exiting loop gracefully.")
                     break
 
+                if stream.get("stop") is not stop_flag:
+                    break
+                if stream.get("updates_ref") is not None:
+                    from core.python_core.session_updates import matches
+                    if not matches(self, stream["updates_relay"], sess, stream["updates_ref"], "live"):
+                        break
                 # rotation check
                 try:
                     st = os.stat(log_path)
@@ -328,40 +426,12 @@ class Agent(BootAgent):
                     )
 
                 if new_lines:
-                    rendered = []
-                    for line in new_lines:
-                        candidate = line.strip()
-                        try:
-                            # Older encrypted deployments can contain one
-                            # plaintext structured boot record written before
-                            # the logger key was armed. Accept and redact that
-                            # valid JSON directly; ciphertext still takes the
-                            # authenticated decrypt path, and corrupt content is
-                            # still surfaced as malformed below.
-                            try:
-                                entry = json.loads(candidate)
-                            except json.JSONDecodeError:
-                                if self.key_bytes:
-                                    candidate = Logger.decrypt_log_line(
-                                        candidate, self.key_bytes
-                                    )
-                                entry = json.loads(candidate)
-                            safe_entry = Logger.redact_structure(entry)
-                            rendered.append(Logger.render_log_line(safe_entry))
-                        except Exception:
-                            rendered.append(f"[MALFORMED] {candidate}")
-
-                    # Structured redaction above protects normal Logger
-                    # entries. This second pass covers renderer output and
-                    # malformed/free-form lines without touching agent logs on
-                    # disk.
-                    rendered = self._redact_log_lines(rendered, stream)
-
+                    rendered = self._render_lines(new_lines, stream)
                     if self.debug.is_enabled():
                         h = self._hash_lines(rendered)
                         self.log(f"[LOG_STREAMER] 🚀 Broadcasting {len(rendered)} lines hash={h} sess={sess}")
 
-                    self._broadcast_log_lines(token, target, sess, offset, rendered)
+                    self._broadcast_log_lines(token, target, sess, offset, rendered, stream.get("updates_ref"))
 
                     offset += len(new_lines)
 
@@ -372,6 +442,11 @@ class Agent(BootAgent):
 
         except Exception as e:
             self.log(f"Error in stream loop", error=e)
+        finally:
+            if f is not None:
+                f.close()
+            if self.active_streams.get(sess, {}).get("stop") is stop_flag:
+                self.active_streams.pop(sess, None)
 
     def has_fresh_broadcast_flag(self, relay_uid: str, session_id: str, threshold: int = 900) -> bool:
         """
@@ -407,7 +482,7 @@ class Agent(BootAgent):
 
         return fresh_relays, len(endpoints)
 
-    def _broadcast_log_lines(self, token: str, target: str, sess: str, offset: int, lines: list):
+    def _broadcast_log_lines(self, token: str, target: str, sess: str, offset: int, lines: list, ref=None):
         """
         Streams rendered log lines to Phoenix via crypto_reply.
         Uses BootAgent's unified callback for signing and dispatch.
@@ -431,6 +506,8 @@ class Agent(BootAgent):
                 "timestamp": int(time.time()),
             }
 
+            if ref is not None:
+                payload["updates_ref"] = ref
             # Send securely via BootAgent's crypto pipeline
             self.crypto_reply(
                 response_handler=return_handler,

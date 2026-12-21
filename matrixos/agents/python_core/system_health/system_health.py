@@ -4,6 +4,7 @@ sys.path.insert(0, os.getenv("SITE_ROOT"))
 sys.path.insert(0, os.getenv("AGENT_PATH"))
 
 from core.python_core.boot_agent import BootAgent
+from core.python_core.mixin.reflex_service import serve_reflex
 from core.python_core.utils.swarm_sleep import interruptible_sleep
 from core.python_core.class_lib.packet_delivery.utility.encryption.utility.identity import IdentityObject
 
@@ -31,6 +32,13 @@ class Agent(BootAgent):
         self.last_alerts = {}
 
         self.log(f"[SYSTEM-HEALTH] Ready. Mem>{self.mem_threshold} CPU>{self.cpu_threshold} Disk>{self.disk_threshold} Reporting→{self.report_to_role}")
+
+    def cmd_reflex_health(self, content, packet, identity=None):
+        def observe():
+            return {"memory_percent": psutil.virtual_memory().percent,
+                    "disk_percent": psutil.disk_usage("/").percent,
+                    "cpu_percent": psutil.cpu_percent(interval=0.1)}
+        return serve_reflex(self, content, identity, "system.health", observe)
 
     def send_status_report(self, service_name, status, severity, details):
         """Send a structured status event packet with metrics attached."""

@@ -15,7 +15,8 @@ import queue
 import stat
 import re
 import psutil
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from core.python_core.utils.packet_wakeup import PacketWakeup, TICK as INBOX_TICK
 from enum import Enum
 from pathlib import Path
 from core.python_core.class_lib.service.service_endpoint import ServiceEndpoint
@@ -23,7 +24,7 @@ from core.python_core.class_lib.packet_delivery.interfaces.base_packet import Ba
 from core.python_core.mixin.ghost_rider_ultra import GhostRiderUltraMixin
 from core.python_core.class_lib.time_utils.heartbeat_checker import check_heartbeats
 from core.python_core.core_spawner import CoreSpawner
-from core.python_core.lifecycle_fence import LifecycleFence, GENERATION_ENV
+from core.python_core.lifecycle_fence import LifecycleBusy, LifecycleFence, GENERATION_ENV
 from core.python_core.safe_paths import runtime_directory, static_directory, child_directory, open_beneath, write_file_at
 from core.python_core.class_lib.file_system.file_system_builder import FileSystemBuilder
 from core.python_core.mixin.identity_registry import IdentityRegistryMixin
@@ -136,6 +137,7 @@ class BootAgent(PacketFactoryMixin, PacketDeliveryFactoryMixin, PacketReceptionF
 
         #is the agent_tree loaded?
         self.is_agent_tree_loaded = False
+        self._service_catalog_ready = threading.Event()
 
 
         config = EncryptionConfig()
@@ -875,7 +877,6 @@ class BootAgent(PacketFactoryMixin, PacketDeliveryFactoryMixin, PacketReceptionF
             self._packet_listener_anchored(incoming_fd)
 
     def _packet_listener_anchored(self, incoming_fd):
-        last_dir_mtime = os.fstat(incoming_fd).st_mtime_ns
         #TOP TRY
         try:
 
@@ -891,100 +892,100 @@ class BootAgent(PacketFactoryMixin, PacketDeliveryFactoryMixin, PacketReceptionF
             self.running = False
             return
 
+        try:
+            with closing(PacketWakeup(incoming_fd)) as wake:
+                self.log(f"Packet listener ready ({wake.backend})")
+                self._receive_inbox(incoming_fd, ra, wake)
+        finally:
+            ra.close()
+
+    def _receive_inbox(self, incoming_fd, ra, wake):
+        next_tick = 0.0
         while self.running:
-
-            #Main Try
             try:
-
                 self._emit_beacon_packet_listener()
+                # Scan once at startup and on every wake, including the safety tick.
+                for fname in os.listdir(incoming_fd):
+                    #dynamic config packet
+                    try:
+                        if not fname.startswith("pk_") or not fname.endswith(".json"):
+                            continue
+                        identity_at_read = self._regular_entry_identity(incoming_fd, fname)
 
-                current_dir_mtime = os.fstat(incoming_fd).st_mtime_ns
-                if current_dir_mtime != last_dir_mtime:
-                    last_dir_mtime = current_dir_mtime
+                        pk = self.get_delivery_packet("standard.command.packet", new=True)
+                        pk2 = self.get_delivery_packet("standard.general.json.packet", new=True)
+                        pk.set_packet(pk2)
 
-                    for fname in os.listdir(incoming_fd):
-                        #dynamic config packet
+                        packet = ra.set_identifier(fname) \
+                                   .set_packet(pk) \
+                                   .receive()
+
                         try:
-                            if not fname.startswith("pk_") or not fname.endswith(".json"):
-                                continue
-                            identity_at_read = self._regular_entry_identity(incoming_fd, fname)
-
-                            pk = self.get_delivery_packet("standard.command.packet", new=True)
-                            pk2 = self.get_delivery_packet("standard.general.json.packet", new=True)
-                            pk.set_packet(pk2)
-
-                            packet = ra.set_identifier(fname) \
-                                       .set_packet(pk) \
-                                       .receive()
-
-                            try:
-                                self._unlink_received_entry(incoming_fd, fname, identity_at_read)
-                            except Exception as e:
-                                pass
-
-                            try:
-                                identity=ra.get_identity()
-                            except Exception as e:
-                                identity=None
-
-                            try:
-                                pk = packet.get_packet()
-                            except Exception as e:
-                                self.log(f"Failed to process {fname} :{pk}", error=e, block="dynamic_config_packet")
-                                pk={}
-
-                            if ra.get_error_success() or packet is None:
-                                pk={}
-                                self.log(f"Failed to receive data from reception agent or error: {ra.get_error_success_msg()}.")
-
-                            if self.debug.is_enabled():
-                                self.log(f"processing packet: {fname}")
-
-                            handler = pk.get("handler")
-                            if not handler:
-                                self.log(f"[UNIFIED][SKIP] No 'call' in: {fname} packet: {pk}")
-                                continue
-
-                            handler_name = pk.get("handler")
-                            content = pk.get("content", {})
-
-                            # 1. Check if the class has a direct method with this name
-                            handler_fn = getattr(self, handler_name, None)
-                            #factory handler check
-
-                            if not handler_name.startswith("cmd_"):
-                                self.log(f"[INVALID HANDLER NAME]: {handler_name}")
-                                continue
-
-                            if callable(handler_fn):
-                                try:
-                                    handler_fn(content, pk, identity)
-                                    if self.debug.is_enabled():
-                                        self.log(f"[UNIFIED] ✅ Executed handler: {handler_name}")
-                                    continue
-                                except Exception as e:
-                                    self.log(f"[UNIFIED][ERROR] Handler '{handler_name}' failed: {e}")
-
+                            self._unlink_received_entry(incoming_fd, fname, identity_at_read)
                         except Exception as e:
-                            self.log(f"Failed to process {fname}", error=e)
+                            pass
+
+                        try:
+                            identity=ra.get_identity()
+                        except Exception as e:
+                            identity=None
+
+                        try:
+                            pk = packet.get_packet()
+                        except Exception as e:
+                            self.log(f"Failed to process {fname} :{pk}", error=e, block="dynamic_config_packet")
+                            pk={}
+
+                        if ra.get_error_success() or packet is None:
+                            pk={}
+                            self.log(f"Failed to receive data from reception agent or error: {ra.get_error_success_msg()}.")
+
+                        if self.debug.is_enabled():
+                            self.log(f"processing packet: {fname}")
+
+                        handler = pk.get("handler")
+                        if not handler:
+                            self.log(f"[UNIFIED][SKIP] No 'call' in: {fname} packet: {pk}")
                             continue
 
-            except Exception as loop_error:
+                        handler_name = pk.get("handler")
+                        content = pk.get("content", {})
 
+                        # 1. Check if the class has a direct method with this name
+                        handler_fn = getattr(self, handler_name, None)
+                        #factory handler check
+
+                        if not handler_name.startswith("cmd_"):
+                            self.log(f"[INVALID HANDLER NAME]: {handler_name}")
+                            continue
+
+                        if callable(handler_fn):
+                            try:
+                                handler_fn(content, pk, identity)
+                                if self.debug.is_enabled():
+                                    self.log(f"[UNIFIED] ✅ Executed handler: {handler_name}")
+                                continue
+                            except Exception as e:
+                                self.log(f"[UNIFIED][ERROR] Handler '{handler_name}' failed: {e}")
+
+                    except Exception as e:
+                        self.log(f"Failed to process {fname}", error=e)
+                        continue
+
+            except Exception as loop_error:
                 self.log("Error in loop", error=loop_error, block="main_try")
 
-            #packet_listener_post call
-            try:
-                handler_fn = getattr(self, "packet_listener_post", None)
-                if callable(handler_fn):
-                    self.packet_listener_post() #used as hook or cron, so any operation that effects the agent_tree for instance stay on same thread
+            # Preserve maintenance cadence even under continuous packet traffic.
+            if time.monotonic() >= next_tick:
+                try:
+                    handler_fn = getattr(self, "packet_listener_post", None)
+                    if callable(handler_fn):
+                        handler_fn()
+                except Exception as e:
+                    self.log(error=e, block="packet_listener_post")
+                next_tick = time.monotonic() + INBOX_TICK
 
-            except Exception as e:
-                self.log(error=e, block="packet_listener_post")
-
-            interruptible_sleep(self, 2)
-
-        ra.close()
+            wake.wait(self, next_tick)
 
     def save_directive(self, path: dict, node_tree :dict, football:Football):
         """
@@ -1518,7 +1519,9 @@ class BootAgent(PacketFactoryMixin, PacketDeliveryFactoryMixin, PacketReceptionF
 
         emit_beacon = self.check_for_thread_poke("spawn_manager", timeout=60)
 
+        retry_ids = None
         while self.running:
+            deferred = set()
             try:
 
                 emit_beacon()
@@ -1543,14 +1546,16 @@ class BootAgent(PacketFactoryMixin, PacketDeliveryFactoryMixin, PacketReceptionF
                     if mtime != last_tree_mtime:
                         football = self.get_football(type=self.FootballType.CATCH)
                         tp = self.load_directive(tree_path, football=football, directory_fd=directive_fd)
-                        self._service_manager_services = getattr(tp, "_service_manager_services", [])
 
                         if not tp or not hasattr(tp, "root") or not isinstance(tp.root, dict):
                             self.log("[SPAWN] Corrupt or invalid tree — deleting and re-requesting.")
                             self._unlink_received_entry(directive_fd, "agent_tree.json", directive_identity)
                             continue
 
+                        # Publish the catalog before waking first-time log requests.
+                        self._service_manager_services = getattr(tp, "_service_manager_services", [])
                         self.is_agent_tree_loaded = True
+                        self._service_catalog_ready.set()
                         tree = tp.root
                         last_tree_mtime = mtime
                         if self.debug.is_enabled():
@@ -1567,6 +1572,9 @@ class BootAgent(PacketFactoryMixin, PacketDeliveryFactoryMixin, PacketReceptionF
                     if not node:
                         self.log(f"[SPAWN] Could not find node for {child_id}")
                         interruptible_sleep(self, 3)
+                        continue
+
+                    if retry_ids is not None and node.get("universal_id") not in retry_ids:
                         continue
 
                     # Skip deleted nodes
@@ -1625,12 +1633,25 @@ class BootAgent(PacketFactoryMixin, PacketDeliveryFactoryMixin, PacketReceptionF
                                 universal_id=node.get("universal_id"),
                                 agent_name=node.get("name"),
                                 tree_node=node,
-                                keychain=self.ring_keychain(node)
+                                keychain=self.ring_keychain(node),
+                                deferred=deferred,
                             )
 
             except Exception as e:
                 self.log(error=e, block="main_try")
 
+            # Give only lock-contended children one early retry. Re-read the
+            # directive and repeat all checks, without shortening the normal
+            # heartbeat and shutdown grace period for other agents.
+            if deferred and retry_ids is None:
+                retry_ids = deferred
+                self.log(f"[SPAWN] Lifecycle busy, retrying {len(deferred)} deferred start(s) in 1s.")
+                interruptible_sleep(self, 1)
+                continue
+            if deferred:
+                self.log(f"[SPAWN] Lifecycle still busy, {len(deferred)} start(s) deferred to next pass.",
+                         level="WARNING")
+            retry_ids = None
             interruptible_sleep(self, 15)
 
     def clear_to_spawn(self, universe, universal_id)->bool:
@@ -1753,7 +1774,7 @@ class BootAgent(PacketFactoryMixin, PacketDeliveryFactoryMixin, PacketReceptionF
 
         return {}
 
-    def spawn_agent_direct(self, universe, spawner, universal_id, agent_name, tree_node, keychain=None):
+    def spawn_agent_direct(self, universe, spawner, universal_id, agent_name, tree_node, keychain=None, *, deferred=None):
         # Acquire before constructing CoreSpawner: construction and channel,
         # pod, and identity setup all write into the universe.
         try:
@@ -1765,6 +1786,12 @@ class BootAgent(PacketFactoryMixin, PacketDeliveryFactoryMixin, PacketReceptionF
                 if fence.read_state()["boot_id"] != self.path_resolution["reboot_uuid"]:
                     raise RuntimeError("Agent boot does not match the active universe")
                 return self._spawn_agent_direct_fenced(universe, spawner, universal_id, agent_name, tree_node, keychain)
+        except LifecycleBusy:
+            if deferred is not None:
+                deferred.add(universal_id)
+            else:
+                self.log(f"[SPAWN] Lifecycle busy, deferred start of {universal_id}.")
+            return None
         except Exception as exc:
             self.log(f"[SPAWN-ERROR] Lifecycle fence refused spawn of {universal_id}: {exc}")
             return None

@@ -3,6 +3,29 @@ import stat
 import time
 from core.python_core.safe_paths import open_beneath
 
+
+def _heartbeat_mtime(directory_fd, name, agent_id):
+    """Reopen once if a regular heartbeat was replaced between open and stat."""
+    for attempt in range(2):
+        try:
+            fd = open_beneath(directory_fd, name, os.O_PATH | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            if not attempt:
+                raise
+            # Do not report a missing directory or authorize a restart on churn.
+            break
+        try:
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise ValueError(f"Unsafe heartbeat entry: {name} (agent={agent_id})")
+        if info.st_nlink == 1:
+            return info.st_mtime
+        # The old inode has no directory entry. Never use its timestamp.
+    raise ValueError(f"Heartbeat changed during inspection: {name} (agent={agent_id})")
+
+
 def check_heartbeats(comm_root, agent_id, time_delta_timeout=0, *, directory_fd=None):
     """
     Always return a dict:
@@ -34,14 +57,7 @@ def check_heartbeats(comm_root, agent_id, time_delta_timeout=0, *, directory_fd=
                 fpath = os.path.join(base, fname)
                 last_seen = os.path.getmtime(fpath)
             else:
-                fd = open_beneath(directory_fd, fname, os.O_PATH | os.O_NOFOLLOW)
-                try:
-                    info = os.fstat(fd)
-                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                        raise ValueError(f"Unsafe heartbeat entry: {fname}")
-                    last_seen = info.st_mtime
-                finally:
-                    os.close(fd)
+                last_seen = _heartbeat_mtime(directory_fd, fname, agent_id)
             last_seen_any = max(last_seen_any, last_seen)
 
             if wake_due and now < wake_due:

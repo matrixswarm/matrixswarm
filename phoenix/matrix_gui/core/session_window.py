@@ -6,6 +6,8 @@ from pathlib import Path
 import inspect
 import copy
 from PyQt6 import QtWidgets
+from PyQt6.QtCore import pyqtSignal
+from matrix_gui.core.panel.agent_tree.saved import SavedTree
 from PyQt6.QtGui import QIcon
 from PyQt6.QtCore import QSize, QTimer, QMetaObject, Qt, Q_ARG, pyqtSlot
 from PyQt6.QtWidgets import (
@@ -177,6 +179,7 @@ class SessionWindow(QMainWindow):
     @extends QMainWindow
     """
 
+    connection_event = pyqtSignal(str)
     def __init__(self, deployment_id, session_id, cockpit_id, deployment, conn, bus, inbound, outbound, ctx):
         """
         Initializes the SessionWindow with all necessary backend and frontend components.
@@ -312,13 +315,68 @@ class SessionWindow(QMainWindow):
             # Events
             self.bus.on("channel.packet.sent", self._handle_packet_sent)
             self.bus.on(f"inbound.verified.swarm_feed.alert", self._handle_swarm_alert)
+            self._online = False
+            self._live = False
+            self.tree.verified_tree.connect(self._live_tree_ready)
+            self.connection_event.connect(self._set_reception, Qt.ConnectionType.QueuedConnection)
+            self.control_bar.setEnabled(False)
             self.bus.on("channel.status", self._handle_channel_status)
+            QTimer.singleShot(0, lambda: self._set_reception(self.ctx.status.get(self.preferred_incoming_uid, "")))
             self.bus.on(f"inbound.verified.agent_log_view.update", self._handle_log_update)
             self.bus.on("gui.agent.selected", self._handle_agent_selected)
             self.bus.on("gui.log.token.updated", self._set_active_log_token)
 
         except Exception as e:
             emit_gui_exception_log("session_window.__init__", e)
+
+    def _live_tree_ready(self):
+        self.updates.rendered()
+        if not self._online or self._live:
+            return
+        self._live = True
+        self.saved.hide()
+        self.tree.show()
+        self.control_bar.setEnabled(True)
+
+    def _set_reception(self, status):
+        if status == "heartbeat_sent":
+            return
+        if status != "connected":
+            if self._online:
+                self.updates.close_route()
+                self._live = self._online = self.tree.active = False
+                self.tree._update_queue.clear()
+                self.tree.hide()
+                self.tree.tree.clear()
+                self.tree._rendered_tree_root = {}
+                self.control_bar.set_selected_agent(None)
+                self.control_bar.setEnabled(False)
+                self.stacked.setCurrentWidget(self.default_panel)
+                self.detail_panel.current_uuid = ""
+                self.detail_panel.current_config = {}
+                self.detail_panel._clear_agent_data()
+                self.detail_panel.inspector_group.hide()
+                self.detail_panel.config_group.hide()
+                self.log_view.set_active_token(None)
+                self.saved.show()
+            return
+        if self._online:
+            return
+        self._online = self.tree.active = True
+        if self.updates.ticket:
+            self.updates.open()
+            return
+        incoming = next((a.get("connection", {}) for a in self.deployment.get("agents", [])
+                         if a.get("universal_id") == self.preferred_incoming_uid), {})
+        outgoing = self.outbound_dispatcher.get_outbound_connection() or {}
+        if incoming.get("proto") != "wss" or outgoing.get("connection", {}).get("proto") != "https":
+            return
+        from matrix_gui.core.class_lib.packet_delivery.packet.standard.command.packet import Packet
+        packet = Packet()
+        packet.set_data({"handler":"cmd_initial_tree", "ts":time.time(),
+                         "content":{"session_id":self.session_id}})
+        self.bus.emit("outbound.message", session_id=self.session_id,
+                      channel="outgoing.command", packet=packet)
 
     def start_pipe_timer(self):
         """
@@ -383,7 +441,12 @@ class SessionWindow(QMainWindow):
         try:
             self.active_log_token = token
             self.current_log_title = agent_title or "Unknown"
-            self.log_view.set_active_token(token)  # reset log panel
+            # Keep the last verified snapshot until a matching reply arrives.
+            if token and self.updates.ticket and self.updates.mode == "once" and token == self.updates.log_token:
+                self.log_view.set_active_token(token, preserve=True)
+            else:
+                self.log_view.set_active_token(token)
+                self.last_log_ts = None
             self._update_log_status_bar()
         except Exception as e:
             emit_gui_exception_log("session_window._set_active_log_token", e)
@@ -406,6 +469,8 @@ class SessionWindow(QMainWindow):
                     # only update the selected/preferred incoming transport
                     if not self.preferred_incoming_uid or channel == self.preferred_incoming_uid:
                         self.incoming_badge.setText(f"Incoming: {channel}  {dot}")
+                        if channel == self.preferred_incoming_uid:
+                            self.connection_event.emit(status)
 
 
                 elif ch == "outgoing.command":
@@ -514,7 +579,15 @@ class SessionWindow(QMainWindow):
             layout.setSpacing(4)
             deployment = copy.deepcopy(self.deployment)
             self.tree = PhoenixAgentTree(session_id=self.session_id, bus=self.bus, conn=self.conn, deployment=deployment, parent=self)
+            self.saved = SavedTree(deployment, self)
+            from matrix_gui.core.session_updates import SessionUpdates
+            self.updates = SessionUpdates(self)
+            self.tree.updates = self.updates
+            self.inbound_dispatcher.update_policy = self.updates
+            layout.addWidget(self.updates)
+            layout.addWidget(self.saved)
             layout.addWidget(self.tree)
+            self.tree.hide()
             box.setLayout(layout)
             return box
         except Exception as e:
@@ -537,20 +610,7 @@ class SessionWindow(QMainWindow):
             self.control_bar.set_selected_agent(node)
 
             if not panels:
-                # A plain tree selection must not leave an older plugin's
-                # contextual controls visible under the session command deck.
-                self.control_bar.remove_prefix_button()
-                self.control_bar.clear_secondary_buttons()
-                self.control_bar.set_context("Cockpit")
-                self.control_bar.hide_secondary_row()
                 return
-
-            selected_name = (
-                node.get("name")
-                or node.get("agent_name")
-                or node.get("universal_id")
-                or "Selected agent"
-            )
 
             all_buttons = []
 
@@ -576,15 +636,7 @@ class SessionWindow(QMainWindow):
                 else:
                     print(f"[DEBUG] {panel_name} has no usable buttons, ignoring")
 
-            # Only update toolbar if we actually collected something
-            self.control_bar.remove_prefix_button()
-            self.control_bar.set_context(f"Agent / {selected_name}")
-            if all_buttons:
-                self.control_bar.clear_secondary_buttons()
-                self.control_bar.add_secondary_buttons(all_buttons)
-            else:
-                self.control_bar.clear_secondary_buttons()
-                self.control_bar.hide_secondary_row()
+            self.control_bar.set_panel_actions(all_buttons)
 
         except Exception as e:
             emit_gui_exception_log("SessionWindow._handle_agent_selected", e)
@@ -655,13 +707,8 @@ class SessionWindow(QMainWindow):
         """
         try:
             self.stacked.setCurrentWidget(self.default_panel)
-            # Returning home must clear specialty-panel affordances. Leaving
-            # them visible was the source of the old toolbar continuity leak.
             if hasattr(self, "control_bar"):
-                self.control_bar.remove_prefix_button()
-                self.control_bar.clear_secondary_buttons()
-                self.control_bar.set_context("Cockpit")
-                self.control_bar.hide_secondary_row()
+                self.control_bar.set_panel_open(False)
                 self.control_bar.refresh_toggle_states()
         except Exception as e:
             emit_gui_exception_log("SessionWindow.show_default_panel", e)
@@ -684,26 +731,7 @@ class SessionWindow(QMainWindow):
 
             self._schedule_specialty_panel_activation(panel)
 
-            panel_name = panel.windowTitle().strip() if panel.windowTitle() else ""
-            if not panel_name:
-                panel_name = panel.__class__.__name__.replace("Panel", "")
-
-            self.control_bar.remove_prefix_button()
-            self.control_bar.clear_secondary_buttons()
-            self.control_bar.set_context(f"Panel / {panel_name}")
-
-            if hasattr(panel, "get_panel_buttons"):
-                buttons = panel.get_panel_buttons()
-                for btn in buttons:
-                    self.control_bar.add_secondary_buttons([btn])
-            else:
-                self.control_bar.hide_secondary_row()
-
-            # Context rail always starts with an explicit route back to the
-            # cockpit, followed by the specialty panel's own actions.
-            self.control_bar.add_prefix_button("‹", "Cockpit", self.show_default_panel)
-            self.control_bar.show_secondary_row()
-            print("[DEBUG] Added cockpit context prefix")
+            self.control_bar.set_panel_open(True)
         except Exception as e:
             emit_gui_exception_log("session_window.show_specialty_panel", e)
 
@@ -753,7 +781,12 @@ class SessionWindow(QMainWindow):
             layout.setSpacing(4)
 
             # Status line inside the box
-            self.log_status_label = StatusLabel("Agent Logs: —")
+            self.log_status_label = StatusLabel("—")
+            self.log_status_label.setTextFormat(Qt.TextFormat.PlainText)
+            # The selected name and line count must not resize the window.
+            self.log_status_label.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred
+            )
             layout.addWidget(self.log_status_label)
 
             # The actual log view
@@ -809,14 +842,16 @@ class SessionWindow(QMainWindow):
             token = content.get("token")
             lines = content.get("lines", [])
 
-            if not lines:
-                return
-
+            # Empty snapshots also complete a request.
             # Token check
-            if token != self.log_view.get_active_token():
+            if not self._live or not token or token != self.log_view.get_active_token():
                 return
 
+            if not self.updates.received_log(content):
+                return
             if not self.log_paused:
+                if self.updates.ticket and self.updates.mode == "once":
+                    self.log_view.set_active_token(token)
                 self.log_view.append_log_lines(lines)
                 self.last_log_ts = time.time()
 
@@ -867,6 +902,7 @@ class SessionWindow(QMainWindow):
 
         try:
             self.log_paused = not self.log_paused
+            self.updates._show(self.updates.status.text())
             self._update_log_status_bar()
             self.control_bar.refresh_toggle_states()
         except Exception as e:
@@ -1345,13 +1381,18 @@ class SessionWindow(QMainWindow):
                 if self.last_log_ts else "—"
             )
             mode = "⏸️ Paused" if self.log_paused else "📡 Live"
+            if self.updates.ticket and not self.log_paused:
+                if not self.updates.ready:
+                    mode = "Waiting"
+                elif self.updates.mode == "once":
+                    mode = "Snapshot"
             label = self.current_log_title or "Unknown"
 
             # Show log status on the inside label (not the border)
             count = getattr(self, "_last_log_count", 0)
-            self.log_status_label.setText(
-                f"Agent Logs: {label} ({mode} at {time_str} – {count} lines)"
-            )
+            status = f"{label}  ·  {mode} at {time_str}  ·  {count} lines"
+            self.log_status_label.setText(status)
+            self.log_status_label.setToolTip(status)
 
         except Exception as e:
             emit_gui_exception_log("session_window._update_log_status_bar", e)

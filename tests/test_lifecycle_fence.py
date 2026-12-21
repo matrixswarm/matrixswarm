@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "matrixos"))
-from core.python_core.lifecycle_fence import LifecycleError, LifecycleFence
+from core.python_core.lifecycle_fence import LifecycleBusy, LifecycleError, LifecycleFence
 
 
 class FenceTests(unittest.TestCase):
@@ -48,7 +48,7 @@ class FenceTests(unittest.TestCase):
     def test_locked_spawn_fails_without_waiting(self):
         with self.fence().exclusive() as f:
             f.write_state("ACTIVE", self.generation, "20261112_120000")
-            with self.assertRaises(LifecycleError), self.fence().shared(self.generation):
+            with self.assertRaises(LifecycleBusy), self.fence().shared(self.generation):
                 pass
 
     def test_traversal_does_not_require_directory_read_permission(self):
@@ -84,8 +84,10 @@ class FenceTests(unittest.TestCase):
                                 log=lambda *args, **kwargs: None)
         with patch.object(module, "LifecycleFence", side_effect=lambda base, universe: self.fence()), \
              patch.dict(os.environ, {module.GENERATION_ENV: self.generation}):
+            deferred = set()
             with self.fence().exclusive():
-                BootAgent.spawn_agent_direct(agent, "golden", "matrix", "child", "child", {})
+                BootAgent.spawn_agent_direct(agent, "golden", "matrix", "child", "child", {}, deferred=deferred)
+            self.assertEqual(deferred, {"child"})
             self.assertEqual(calls, [])
             BootAgent.spawn_agent_direct(agent, "golden", "matrix", "child", "child", {})
             self.assertEqual(len(calls), 1)
@@ -93,7 +95,9 @@ class FenceTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
         with patch.object(module, "LifecycleFence", side_effect=lambda base, universe: self.fence()), \
              patch.dict(os.environ, {module.GENERATION_ENV: "b" * 32}):
-            BootAgent.spawn_agent_direct(agent, "golden", "matrix", "child2", "child", {})
+            deferred = set()
+            BootAgent.spawn_agent_direct(agent, "golden", "matrix", "child2", "child", {}, deferred=deferred)
+            self.assertFalse(deferred)
             self.assertEqual(len(calls), 1)
 
     def test_corrupt_state_and_untrusted_files_fail_closed(self):

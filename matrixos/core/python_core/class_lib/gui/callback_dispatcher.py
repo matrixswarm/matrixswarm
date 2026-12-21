@@ -196,6 +196,21 @@ class PhoenixCallbackDispatcher:
             if not quiet:
                 self.agent.log(f"[CALLBACK] Found {len(endpoints)} endpoints for rpc_role='{rpc_role}'")
 
+            ref = content.get("updates_ref") if response_handler == "agent_log_view.update" else None
+            if response_handler in ("crypto_alert.update", "npc_simulator.gameboard.response"):
+                from core.python_core.session_updates import current
+                if len(endpoints) != 1 or not session_id:
+                    return False
+                policy = current(self.agent, endpoints[0].get_universal_id(), session_id)
+                if policy is not None:
+                    if policy.get("mode") != "live":
+                        return False
+                    ref = policy["ref"]
+            if ref is not None:
+                from core.python_core.session_updates import matches
+                endpoints = [ep for ep in endpoints if matches(self.agent, ep.get_universal_id(), session_id, ref)]
+                if len(endpoints) != 1:
+                    return False
             # === 3. Encrypt + Sign ===
             payload = {"handler": response_handler, "content": content}
 
@@ -220,6 +235,8 @@ class PhoenixCallbackDispatcher:
                 data["session_id"] = session_id
 
             pk.set_data(data)
+            if ref is not None:
+                pk.set_payload_item("updates_ref", ref)
 
             # === 4. Send ===
             delivered = False

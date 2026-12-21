@@ -293,7 +293,9 @@ class Agent(BootAgent):
         Raises:
             ValueError: If the message recipient hash could not be generated.
         """
-        envelope = self._secure_envelope(payload, session_id)
+        return self._mime_message(self._secure_envelope(payload, session_id), subject)
+
+    def _mime_message(self, envelope, subject=None):
         payload_b64 = base64.b64encode(json.dumps(envelope, separators=(",", ":")).encode("utf-8")).decode("ascii")
 
         msg = EmailMessage()
@@ -502,7 +504,7 @@ class Agent(BootAgent):
                     imap.uid("STORE", msg_id, "+FLAGS.SILENT", r"(\Deleted)")
                     continue
 
-                self._touch_session_flag(session_id)
+                self._register_verified_heartbeat(inner)
                 imap.uid("STORE", msg_id, "+FLAGS.SILENT", r"(\Deleted)")
 
             imap.expunge()
@@ -516,6 +518,26 @@ class Agent(BootAgent):
                     imap.logout()
             except Exception:
                 pass
+
+    def _register_verified_heartbeat(self, inner):
+        """Only after authentication, recipient, expiry and replay checks."""
+        from core.python_core.session_updates import register, valid_id
+        sid = self._extract_session_from_heartbeat_payload(inner)
+        beat = inner.get("heartbeat", {})
+        if not sid or not isinstance(beat, dict) or beat.get("session_id", sid) != sid:
+            return False
+        ticket = beat.get("updates_ticket")
+        challenge = beat.get("updates_hello")
+        if challenge is not None and (not valid_id(ticket) or not valid_id(challenge)):
+            return False
+        if not register(self._broadcast_dir(), sid, ticket):
+            return False
+        self._touch_session_flag(sid)
+        if challenge is not None:
+            # No user data is accepted as a receipt. Only echo a validated random nonce.
+            receipt = {"type":"updates_ready", "session_id":sid, "challenge":challenge}
+            self._smtp_send_message(self._mime_message(self._secure_envelope(receipt, sid)))
+        return True
 
     def _verify_heartbeat_signature_only(self, packet: Any) -> bool:
         try:
@@ -893,6 +915,8 @@ class Agent(BootAgent):
                 if age > self.heartbeat_timeout_sec:
                     os.remove(path)
                     self._sessions.pop(sid, None)
+                    from core.python_core.session_updates import retire
+                    retire(base, sid)
                     self.log(f"[HEARTBEAT] 🪦 stale flag removed: {fname}")
             except Exception:
                 pass
@@ -1162,6 +1186,9 @@ class Agent(BootAgent):
                 return
 
             packet = self._packet_dict(packet)
+            from core.python_core.session_updates import forward
+            if not forward(self, packet):
+                return False
             session_id = self._extract_session_id(packet)
 
             if identity and identity.has_verified_identity():

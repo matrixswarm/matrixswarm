@@ -3,7 +3,7 @@ import uuid
 from pathlib import Path
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
-    QComboBox, QHBoxLayout, QListView, QMenu, QMessageBox, QPushButton, QSizePolicy,
+    QComboBox, QFormLayout, QHBoxLayout, QListView, QMenu, QMessageBox, QPushButton, QSizePolicy,
     QStyle, QStyleOptionComboBox, QStylePainter, QWidget,
 )
 from PyQt6 import QtCore
@@ -120,27 +120,45 @@ class PhoenixControlPanel(QWidget):
 
         try:
             self.setObjectName("PhoenixControlPanel")
-            self.layout = QHBoxLayout(self)
+            self.layout = QFormLayout(self)
             self.layout.setContentsMargins(6, 6, 6, 6)
             self.layout.setSpacing(4)
 
+            # Keep the session controls together. Qt wraps the management group
+            # as a unit when both groups no longer fit on a single line.
+            self.layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+            self.layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+            session = QHBoxLayout()
+            self.management = QHBoxLayout()
+            self.layout.setLayout(0, QFormLayout.ItemRole.LabelRole, session)
+            self.layout.setLayout(0, QFormLayout.ItemRole.FieldRole, self.management)
+
             # === Primary Controls ===
             self.deployment_selector = DeploymentSelector()
-            self.layout.addWidget(self.deployment_selector)
+            session.addWidget(self.deployment_selector)
 
             self.connect_btn = QPushButton("Connect")
             _set_toolbar_icon(self.connect_btn, "connect")
             self.connect_btn.setObjectName("connect")
             self.connect_btn.clicked.connect(self.launch_deployment_dialog)
-            self.layout.addWidget(self.connect_btn)
-            self.layout.addStretch()
+            self.saved_btn = QPushButton("Saved tree")
+            self.saved_btn.setToolTip("Open the saved agent tree and decrypt alerts offline")
+            self.saved_btn.clicked.connect(self.open_saved_tree)
+            self.update_selector = QComboBox()
+            self.update_selector.addItems(["Live (classic)", "Live", "On demand"])
+            self.update_selector.setAccessibleName("New session updates")
+            self.update_selector.setToolTip("Use Live (classic) with older MatrixOS. Live and On demand require updated agents. Alerts stay live in every mode.")
+            session.addWidget(self.update_selector)
+            session.addWidget(self.connect_btn)
+            session.addWidget(self.saved_btn)
+            self.management.addStretch()
 
             self.conn_btn = QPushButton("Registry")
             _set_toolbar_icon(self.conn_btn, "registry")
             self.conn_btn.setObjectName("connMgr")
             self.conn_btn.setToolTip("Manage registered SSH connections.")
             self.conn_btn.clicked.connect(self.launch_registry_manager)
-            self.layout.addWidget(self.conn_btn)
+            self.management.addWidget(self.conn_btn)
 
             self.swarms_btn = QPushButton("Swarms")
             _set_toolbar_icon(self.swarms_btn, "swarms")
@@ -149,7 +167,7 @@ class PhoenixControlPanel(QWidget):
                 "List and stop active MatrixOS universes on Registry SSH servers."
             )
             self.swarms_btn.clicked.connect(self.open_swarms)
-            self.layout.addWidget(self.swarms_btn)
+            self.management.addWidget(self.swarms_btn)
 
             self.directives_btn = QPushButton("Deploy")
             _set_toolbar_icon(self.directives_btn, "deploy")
@@ -160,11 +178,11 @@ class PhoenixControlPanel(QWidget):
             )
             self.directives_btn.setAccessibleName("Deploy a swarm")
             self.directives_btn.clicked.connect(self.open_directive_manager)
-            self.layout.addWidget(self.directives_btn)
+            self.management.addWidget(self.directives_btn)
 
             #railgun build
             self.build_railgun_menu()
-            self.layout.addStretch()
+            self.management.addStretch()
 
             self.vault_btn = QPushButton("Vault")
             _set_toolbar_icon(self.vault_btn, "vault")
@@ -174,20 +192,20 @@ class PhoenixControlPanel(QWidget):
             )
             self.vault_btn.setAccessibleName("Manage encrypted vault")
             self.vault_btn.clicked.connect(self.reopen_vault)
-            self.layout.addWidget(self.vault_btn)
+            self.management.addWidget(self.vault_btn)
 
             self.terminal_btn = QPushButton("AI Mode")
             self.terminal_btn.setObjectName("terminalMode")
             _set_toolbar_icon(self.terminal_btn, "terminal")
             self.terminal_btn.setToolTip("Configure vault-owned AI access, approve clients, and revoke connections.")
             self.terminal_btn.clicked.connect(self.open_terminal_mode)
-            self.layout.addWidget(self.terminal_btn)
+            self.management.addWidget(self.terminal_btn)
             self.ai_kill_btn = QPushButton("Kill AI")
             self.ai_kill_btn.setToolTip("Revoke every AI connection and close AI inspection tabs until the next vault unlock.")
             self.ai_kill_btn.setStyleSheet("color: #ff7060;")
             self.ai_kill_btn.clicked.connect(self.kill_ai_access)
             self.ai_kill_btn.hide()
-            self.layout.addWidget(self.ai_kill_btn)
+            self.management.addWidget(self.ai_kill_btn)
 
             #keep the registry dialog alive
             self._registry_dialog = None
@@ -222,7 +240,7 @@ class PhoenixControlPanel(QWidget):
 
 
             self.railgun_btn.setMenu(menu)
-            self.layout.addWidget(self.railgun_btn)
+            self.management.addWidget(self.railgun_btn)
 
         except Exception as e:
             emit_gui_exception_log("PhoenixControlPanel.launch", e)
@@ -402,7 +420,13 @@ class PhoenixControlPanel(QWidget):
                     return
 
                 # Tag deployment with its vault id
-                deployment["id"] = dep_id
+                deployment = dict(deployment, id=dep_id)
+                deployment.pop("_updates_ticket", None)
+                deployment.pop("_updates_mode", None)
+                index = self.update_selector.currentIndex()
+                if index > 0:
+                    deployment.update(_updates_ticket=uuid.uuid4().hex,
+                                      _updates_mode=("live", "once")[index - 1])
 
                 # Generate a unique session ID
                 session_id = str(uuid.uuid4())
@@ -415,6 +439,35 @@ class PhoenixControlPanel(QWidget):
                 )
             except Exception as e:
                 emit_gui_exception_log("PhoenixControlPanel.launch_deployment_dialog", e)
+
+    @manual_ui_only
+    def open_saved_tree(self):
+        from PyQt6.QtWidgets import QDialog, QVBoxLayout
+        from matrix_gui.core.panel.agent_tree.saved import SavedTree
+        store = VaultCoreSingleton.get()
+        if store.access_control.ai_mode:
+            return
+        dep_id = self.deployment_selector.currentData()
+        deployment = store.read().get("deployments", {}).get(dep_id)
+        if not deployment:
+            QMessageBox.information(self, "Saved tree", "Select a saved deployment first.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Offline agent tree · {deployment.get('label', 'Saved')} · {dep_id[:8]}")
+        dialog.resize(640,700)
+        QVBoxLayout(dialog).addWidget(SavedTree(deployment,dialog))
+        def invalidate(**kwargs):
+            for child in dialog.findChildren(QDialog):
+                child.reject()
+            dialog.reject()
+        EventBus.on("vault.closed", invalidate)
+        EventBus.on("vault.core.update", invalidate)
+        try:
+            dialog.exec()
+        finally:
+            EventBus.off("vault.closed", invalidate)
+            EventBus.off("vault.core.update", invalidate)
+            dialog.deleteLater()
 
     def reopen_vault(self):
         """Close the active vault and trigger the cockpit’s re-unlock workflow."""
@@ -440,7 +493,7 @@ class PhoenixControlPanel(QWidget):
         #self.vault_data or {}
         self.refresh_deployments()
         ai_mode = VaultCoreSingleton.get().access_control.ai_mode
-        for button in (self.connect_btn, self.conn_btn, self.swarms_btn,
+        for button in (self.connect_btn, self.update_selector, self.saved_btn, self.conn_btn, self.swarms_btn,
                        self.directives_btn, self.railgun_btn):
             button.setEnabled(not ai_mode)
         self.terminal_btn.setText("AI Mode · Access" if ai_mode else "AI Mode")
