@@ -7,7 +7,7 @@ from .base_editor import BaseEditor
 class CryptoAlert(BaseEditor):
     def _build_form(self):
         self.api = QLineEdit(self.config.get("bitcoin_api_url", "https://blockstream.info/api"))
-        self.nano_rpc = QLineEdit(self.config.get("nano_rpc_url", "https://rpc.nano.to"))
+        self.nano_rpc = QLineEdit(self.config.get("nano_rpc_url", "https://node.somenano.com/proxy"))
         self.alert_role = QLineEdit(self.config.get("alert_role", "hive.alert"))
         self.layout.addRow("Bitcoin Esplora API (HTTPS):", self.api)
         self.layout.addRow("Nano node RPC (HTTPS):", self.nano_rpc)

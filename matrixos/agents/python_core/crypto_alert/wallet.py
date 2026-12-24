@@ -13,7 +13,7 @@ NANO_ALPHABET = "13456789abcdefghijkmnopqrstuwxyz"
 NANO_ADDRESS_RE = re.compile(
     r"^(?:nano_|xrb_)[13][13456789abcdefghijkmnopqrstuwxyz]{59}$"
 )
-DEFAULT_NANO_RPC = "https://rpc.nano.to"
+DEFAULT_NANO_RPC = "https://node.somenano.com/proxy"
 
 
 def validate_api_url(value):

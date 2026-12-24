@@ -11,7 +11,7 @@ private keys, exchange credentials, or extended wallet keys.
    profile, just as for Forensic Detective. Keep that same profile for later
    redeployments. Do not share one profile between running crypto agents.
 3. In the agent Config editor choose the Bitcoin Esplora HTTPS API, the Nano node
-   RPC HTTPS URL (default `https://rpc.nano.to`), and the alert
+   RPC HTTPS URL (default `https://node.somenano.com/proxy`), and the alert
    delivery role (default `hive.alert`). Include a relay advertising that role and
    its appropriate handler. The normal RPC/WebSocket return path must be running.
 4. Railgun-deploy the updated MatrixOS sources and updated Phoenix metadata.
@@ -72,7 +72,7 @@ size limit, and no automatic redirect following. The panel shows confirmed BTC,
 pending net BTC, confirmed transaction count, and USDT valuation when a fresh BTC
 price is available. Confirmed-change detection continues without Phemex.
 
-Nano (XNO) uses the default node RPC `https://rpc.nano.to` and only the
+Nano (XNO) uses the default node RPC `https://node.somenano.com/proxy` and only the
 `account_info` action with `include_confirmed`, so alerts use the confirmed
 balance and confirmed block height. Addresses are validated by their `nano_`/`xrb_` prefix,
 alphabet, and BLAKE2b checksum. Balances are kept in raw (1 XNO = 10^30 raw);

@@ -255,7 +255,7 @@ class WalletTests(unittest.TestCase):
             response.status_code = 200
             response.iter_content.return_value = [b"x" * 65537]
             with self.assertRaises(ValueError): fetch_nano_account(NANO_ADDRESS)
-            self.assertEqual(post.call_args.args[0], "https://rpc.nano.to")
+            self.assertEqual(post.call_args.args[0], "https://node.somenano.com/proxy")
             self.assertEqual(post.call_args.kwargs["json"]["action"], "account_info")
             self.assertEqual(post.call_args.kwargs["json"]["account"], NANO_ADDRESS)
             self.assertEqual(post.call_args.kwargs["json"]["include_confirmed"], "true")
