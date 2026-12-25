@@ -276,6 +276,21 @@ class WalletTests(unittest.TestCase):
         self.assertIn("+1.000000000000000000000000000000 XNO", message)
         self.assertIsNone(step(alert, deepcopy(state), wallet=wallet)[1])
 
+    def test_nano_notice_keeps_every_raw_digit(self):
+        # 31-digit raw amounts (> 2**53) must not be rounded to 28 digits.
+        alert = rule(trigger_type="wallet_change", address=NANO_ADDRESS)
+        wallet = dict(asset="XNO", confirmed_raw=10 ** 30, pending_raw=0,
+                      confirmed_tx_count=1, pending_tx_count=0)
+        state, _ = step(alert, {}, wallet=wallet)
+        wallet.update(confirmed_raw=10 ** 30 + 1234567890123456789012345678901,
+                      confirmed_tx_count=2)
+        _, message = step(alert, state, wallet=wallet)
+        self.assertIn("changed by +1.234567890123456789012345678901 XNO", message)
+        self.assertIn("balance 2.234567890123456789012345678901 XNO", message)
+        wallet2 = dict(wallet, confirmed_raw=1, confirmed_tx_count=3)
+        _, message = step(alert, deepcopy(state), wallet=wallet2)
+        self.assertIn("changed by -0.999999999999999999999999999999 XNO", message)
+
 
 class FakeFeed:
     def __init__(self): self.price = 100

@@ -1,6 +1,5 @@
 # Authored by Daniel F MacDonald and ChatGPT-5
 
-from decimal import Decimal
 import math
 import re
 import time
@@ -606,10 +605,12 @@ class AlertCard(QWidget):
             conv_lines.append(f"Armed baseline: {self._runtime.get('baseline', 'waiting')}")
         if t == "wallet_change":
             if "confirmed_raw" in self._live:
-                raw = Decimal(self._live["confirmed_raw"])
-                receivable = Decimal(self._live.get("pending_raw", 0))
-                conv_lines.append(f"Confirmed: {raw / Decimal(10 ** 30):.30f} XNO")
-                conv_lines.append(f"Receivable: {receivable / Decimal(10 ** 30):.30f} XNO")
+                # Integer split, not a Decimal division (28 significant digits).
+                raw = int(self._live["confirmed_raw"])
+                receivable = int(self._live.get("pending_raw", 0))
+                for label, amount in (("Confirmed", raw), ("Receivable", receivable)):
+                    whole, frac = divmod(amount, 10 ** 30)
+                    conv_lines.append(f"{label}: {whole}.{frac:030d} XNO")
                 conv_lines.append(f"Confirmed transactions: {self._live['confirmed_tx_count']}")
                 if "value_usdt" in self._live:
                     conv_lines.append(f"Value: {self._live['value_usdt']:,.2f} USDT")

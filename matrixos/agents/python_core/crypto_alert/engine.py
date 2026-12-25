@@ -268,6 +268,18 @@ class AlertEngine:
         return alert.get("poll_interval", 1)
 
 
+def format_units(amount, decimals, signed=False):
+    """Exact text of an integer amount of smallest units (sats, raw).
+
+    Integer arithmetic only: a Decimal division keeps 28 significant digits,
+    so a 31-digit raw balance would print wrong trailing digits.
+    """
+    amount = int(amount)
+    sign = "-" if amount < 0 else ("+" if signed else "")
+    whole, frac = divmod(abs(amount), 10 ** decimals)
+    return f"{sign}{whole}.{str(frac).rjust(decimals, '0')}"
+
+
 def wallet_balance(wallet):
     """Return (confirmed, pending, decimals, symbol) in the asset's smallest unit."""
     if "confirmed_raw" in wallet:
@@ -289,12 +301,12 @@ def evaluate_rule(alert, state, quote, wallet, other, now):
         observed = {unit_key: confirmed, "confirmed_tx_count": wallet["confirmed_tx_count"]}
         condition = previous is not None and observed != previous
         if condition:
-            delta = (Decimal(confirmed) - Decimal(previous[unit_key])) / (Decimal(10) ** decimals)
-            balance = Decimal(confirmed) / (Decimal(10) ** decimals)
+            delta = format_units(int(confirmed) - int(previous[unit_key]), decimals, signed=True)
+            balance = format_units(confirmed, decimals)
             name = "Nano" if symbol == "XNO" else "Bitcoin"
             detail = (f"{name} address {alert['address'][:8]}…{alert['address'][-6:]}: "
-                      f"confirmed balance changed by {delta:+.{decimals}f} {symbol}; "
-                      f"balance {balance:.{decimals}f} {symbol}; "
+                      f"confirmed balance changed by {delta} {symbol}; "
+                      f"balance {balance} {symbol}; "
                       f"confirmed transactions {wallet['confirmed_tx_count']}.")
         # Preserve pending changes during cooldown, report net change next interval.
         if previous is None or not condition or not alert["alert_enabled"]:
