@@ -1,6 +1,6 @@
 {
     "name": "crypto_alert",
-    "description": "Watches cryptocurrency prices and Bitcoin addresses and sends configured alerts.",
+    "description": "Watches cryptocurrency prices and Bitcoin or Nano addresses and sends configured alerts.",
     "keywords": [
         "cryptocurrency",
         "prices",
@@ -43,6 +43,7 @@
         ],
         "exchange": "phemex",
         "bitcoin_api_url": "https://blockstream.info/api",
+        "nano_rpc_url": "https://node.somenano.com/proxy",
         "watch_list": [],
         "alert_role": "hive.alert"
     }

@@ -44,7 +44,7 @@ class CryptoAlert(PhoenixPanelInterface):
     def _build_ui(self):
         layout = QVBoxLayout()
         top = QHBoxLayout()
-        top.addWidget(QLabel("Crypto Watches · Phemex spot + Bitcoin"))
+        top.addWidget(QLabel("Crypto Watches · Phemex spot + Bitcoin/Nano"))
         top.addStretch()
         self.style_combo = QComboBox()
         self.style_combo.addItems(["Clean Cockpit", "Fusion Reactor", "Arcane Oracle"])
@@ -53,7 +53,7 @@ class CryptoAlert(PhoenixPanelInterface):
         layout.addLayout(top)
         help_text = QLabel(
             "Pairs: BTC/USDT, BTC/ETH, etc. Cross-pairs are derived from USDT spot prices.\n"
-            "Bitcoin watches use public addresses only; the configured explorer sees address queries.\n"
+            "Bitcoin and Nano watches use public addresses only; the configured explorer or node sees address queries.\n"
             "One Shot notifies once. Reset Band prevents recurring threshold alerts from chattering near the boundary.\n"
             "Save commits edits and deletions to encrypted agent state. Editing a watch resets its baseline and hit count."
         )
@@ -74,7 +74,7 @@ class CryptoAlert(PhoenixPanelInterface):
         layout.addWidget(self.scroll_area, 1)
         row = QHBoxLayout()
         self.btn_add = QPushButton("＋ Price / Pair Watch")
-        self.btn_wallet = QPushButton("＋ Bitcoin Address")
+        self.btn_wallet = QPushButton("＋ Bitcoin / Nano Address")
         self.btn_reload = QPushButton("Reload Saved")
         self.btn_save = QPushButton("Save Changes")
         self.btn_add.clicked.connect(lambda: self._add_card())

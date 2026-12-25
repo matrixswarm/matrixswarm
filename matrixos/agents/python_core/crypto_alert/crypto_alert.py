@@ -1,4 +1,4 @@
-"""Phemex price alerts and Bitcoin address watches controlled by Phoenix."""
+"""Phemex price alerts and Bitcoin/Nano address watches controlled by Phoenix."""
 from __future__ import annotations
 
 import os
@@ -16,7 +16,10 @@ from core.python_core.mixin.encrypted_state import EncryptedStateMixin
 from core.python_core.class_lib.packet_delivery.utility.encryption.utility.identity import IdentityObject
 from crypto_alert.engine import AlertEngine
 from crypto_alert.market import PhemexFeed
-from crypto_alert.wallet import DEFAULT_API, fetch_address, validate_api_url
+from crypto_alert.wallet import (
+    DEFAULT_API, DEFAULT_NANO_RPC, fetch_address, fetch_nano_account,
+    validate_api_url, validate_nano_rpc_url,
+)
 
 
 class Agent(EncryptedStateMixin, BootAgent):
@@ -27,6 +30,7 @@ class Agent(EncryptedStateMixin, BootAgent):
         self._rpc_role = config.get("rpc_router_role", "hive.rpc")
         self._alert_role = config.get("alert_role", "hive.alert")
         self._bitcoin_api = validate_api_url(config.get("bitcoin_api_url", DEFAULT_API))
+        self._nano_rpc = validate_nano_rpc_url(config.get("nano_rpc_url", DEFAULT_NANO_RPC))
         self._streams = {}
         self._stream_lock = threading.RLock()
         self._last_stream = 0
@@ -35,13 +39,18 @@ class Agent(EncryptedStateMixin, BootAgent):
         self.feed = PhemexFeed()
         self.engine = AlertEngine(
             self.feed,
-            lambda address: fetch_address(address, self._bitcoin_api),
+            self._fetch_wallet,
             lambda state: self.save_encrypted_state("watches", state),
             self.send_simple_alert,
             saved=saved, initial=config.get("watch_list", []),
         )
         self.log(f"[CRYPTO] Restored {len(self.engine.snapshot()['watch_list'])} watches; "
                  f"persistent state {self._encrypted_state_identity}.")
+
+    def _fetch_wallet(self, address):
+        if address.startswith(("nano_", "xrb_")):
+            return fetch_nano_account(address, self._nano_rpc)
+        return fetch_address(address, self._bitcoin_api)
 
     def _authorized(self, content, identity):
         # Matrix signs service requests. The target guard isolates multiple

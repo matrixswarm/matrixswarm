@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from decimal import Decimal
 import math
 import re
 import threading
@@ -9,7 +10,7 @@ import time
 import uuid
 
 from crypto_alert.market import normalize_pair
-from crypto_alert.wallet import validate_address
+from crypto_alert.wallet import validate_address, validate_nano_address
 
 
 MAX_ALERTS = 64
@@ -59,9 +60,20 @@ def normalize_alert(raw):
         raw.get("reset_band_percent", 0.5), "Reset band", 0, 100
     )
     if trigger == "wallet_change":
-        alert["address"] = validate_address(raw.get("address", ""))
+        address = str(raw.get("address", "")).strip()
+        asset = str(raw.get("asset") or (
+            "XNO" if address.startswith(("nano_", "xrb_")) else "BTC"
+        )).strip().upper()
+        if asset not in ("BTC", "XNO"):
+            raise ValueError("Wallet asset must be BTC or XNO")
+        alert["asset"] = asset
+        if asset == "XNO":
+            alert["address"] = validate_nano_address(address)
+            alert["pair"] = "XNO/USDT"
+        else:
+            alert["address"] = validate_address(address)
+            alert["pair"] = "BTC/USDT"
         alert["poll_interval"] = number(raw.get("poll_interval", 60), "Wallet interval", 30, 3600)
-        alert["pair"] = "BTC/USDT"
     elif trigger == "asset_conversion":
         for field, default in (("from_asset", "BTC"), ("to_asset", "ETH")):
             asset = str(raw.get(field, default)).strip().upper()
@@ -211,7 +223,10 @@ class AlertEngine:
         if wallet:
             live.update(wallet)
             if quote:
-                live["value_usdt"] = wallet["confirmed_sats"] / 1e8 * quote["price"]
+                confirmed, _, decimals, _ = wallet_balance(wallet)
+                live["value_usdt"] = float(
+                    Decimal(confirmed) / (Decimal(10) ** decimals)
+                ) * quote["price"]
         if not is_wallet and (not quote or (alert["trigger_type"] == "asset_conversion" and not other)):
             with self._lock:
                 if alert in self._document["alerts"]:
@@ -253,6 +268,25 @@ class AlertEngine:
         return alert.get("poll_interval", 1)
 
 
+def format_units(amount, decimals, signed=False):
+    """Exact text of an integer amount of smallest units (sats, raw).
+
+    Integer arithmetic only: a Decimal division keeps 28 significant digits,
+    so a 31-digit raw balance would print wrong trailing digits.
+    """
+    amount = int(amount)
+    sign = "-" if amount < 0 else ("+" if signed else "")
+    whole, frac = divmod(abs(amount), 10 ** decimals)
+    return f"{sign}{whole}.{str(frac).rjust(decimals, '0')}"
+
+
+def wallet_balance(wallet):
+    """Return (confirmed, pending, decimals, symbol) in the asset's smallest unit."""
+    if "confirmed_raw" in wallet:
+        return wallet["confirmed_raw"], wallet["pending_raw"], 30, "XNO"
+    return wallet["confirmed_sats"], wallet["pending_sats"], 8, "BTC"
+
+
 def evaluate_rule(alert, state, quote, wallet, other, now):
     """Pure rule evaluation. Baselines and crossing latches belong to alert IDs."""
     state = deepcopy(state)
@@ -261,15 +295,19 @@ def evaluate_rule(alert, state, quote, wallet, other, now):
     crossing_value = None
     if trigger == "wallet_change":
         previous = state.get("wallet")
+        confirmed, _pending, decimals, symbol = wallet_balance(wallet)
+        unit_key = "confirmed_raw" if symbol == "XNO" else "confirmed_sats"
         # Pending transactions are shown but only confirmations trigger notices.
-        observed = {k: wallet[k] for k in ("confirmed_sats", "confirmed_tx_count")}
+        observed = {unit_key: confirmed, "confirmed_tx_count": wallet["confirmed_tx_count"]}
         condition = previous is not None and observed != previous
         if condition:
-            delta = (observed["confirmed_sats"] - previous["confirmed_sats"]) / 1e8
-            detail = (f"Bitcoin address {alert['address'][:8]}…{alert['address'][-6:]}: "
-                      f"confirmed balance changed by {delta:+.8f} BTC; "
-                      f"balance {observed['confirmed_sats'] / 1e8:.8f} BTC; "
-                      f"confirmed transactions {observed['confirmed_tx_count']}.")
+            delta = format_units(int(confirmed) - int(previous[unit_key]), decimals, signed=True)
+            balance = format_units(confirmed, decimals)
+            name = "Nano" if symbol == "XNO" else "Bitcoin"
+            detail = (f"{name} address {alert['address'][:8]}…{alert['address'][-6:]}: "
+                      f"confirmed balance changed by {delta} {symbol}; "
+                      f"balance {balance} {symbol}; "
+                      f"confirmed transactions {wallet['confirmed_tx_count']}.")
         # Preserve pending changes during cooldown, report net change next interval.
         if previous is None or not condition or not alert["alert_enabled"]:
             state["wallet"] = observed
