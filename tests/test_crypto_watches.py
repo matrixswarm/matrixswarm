@@ -262,6 +262,22 @@ class WalletTests(unittest.TestCase):
             self.assertEqual(post.call_args.kwargs["timeout"], (5, 10))
             self.assertFalse(post.call_args.kwargs["allow_redirects"])
 
+    def test_nano_unopened_account_keeps_its_receivable(self):
+        # account_info answers "Account not found" for an account that was never
+        # opened; XNO already sent to it shows up in account_balance's receivable.
+        replies = [b'{"error": "Account not found"}',
+                   b'{"balance": "0", "pending": "1234567890123456789012345678901", '
+                   b'"receivable": "1234567890123456789012345678901"}']
+        with patch("crypto_alert.wallet.requests.post") as post:
+            response = post.return_value.__enter__.return_value
+            response.status_code = 200
+            response.iter_content.side_effect = lambda size: [replies.pop(0)]
+            stats = fetch_nano_account(NANO_ADDRESS)
+        self.assertEqual(stats["confirmed_raw"], 0)
+        self.assertEqual(stats["pending_raw"], 1234567890123456789012345678901)
+        self.assertEqual(post.call_args_list[1].kwargs["json"],
+                         {"action": "account_balance", "account": NANO_ADDRESS})
+
     def test_nano_rule_infers_asset_and_reports_raw_change(self):
         alert = rule(trigger_type="wallet_change", address=NANO_ADDRESS)
         self.assertEqual(alert["asset"], "XNO")

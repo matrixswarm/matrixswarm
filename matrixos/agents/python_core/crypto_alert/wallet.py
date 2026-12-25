@@ -115,11 +115,7 @@ def parse_nano_account(data, address):
             "confirmed_tx_count": height, "pending_tx_count": 0}
 
 
-def fetch_nano_account(address, rpc_url=DEFAULT_NANO_RPC):
-    address = validate_nano_address(address)
-    url = validate_nano_rpc_url(rpc_url)
-    body = {"action": "account_info", "account": address,
-            "receivable": "true", "include_confirmed": "true"}
+def _nano_post(url, body):
     with requests.post(url, json=body, timeout=(5, 10), stream=True,
                        allow_redirects=False) as response:
         response.raise_for_status()
@@ -132,4 +128,25 @@ def fetch_nano_account(address, rpc_url=DEFAULT_NANO_RPC):
                 raise ValueError("Nano node response is too large")
             chunks.append(chunk)
         import json
-        return parse_nano_account(json.loads(b"".join(chunks)), address)
+        return json.loads(b"".join(chunks))
+
+
+def fetch_nano_account(address, rpc_url=DEFAULT_NANO_RPC):
+    address = validate_nano_address(address)
+    url = validate_nano_rpc_url(rpc_url)
+    body = {"action": "account_info", "account": address,
+            "receivable": "true", "include_confirmed": "true"}
+    data = _nano_post(url, body)
+    stats = parse_nano_account(data, address)
+    if data.get("error") == "Account not found":
+        # An account that was never opened can still have XNO sent to it and
+        # not received yet; account_info has no amounts for it, account_balance
+        # does.
+        balance = _nano_post(url, {"action": "account_balance", "account": address})
+        if not isinstance(balance, dict) or balance.get("error"):
+            raise ValueError("Nano node returned an error")
+        waiting = balance.get("receivable", balance.get("pending", "0"))
+        if not isinstance(waiting, str) or not waiting.isdigit():
+            raise ValueError("Nano node returned invalid account amounts")
+        stats["pending_raw"] = int(waiting)
+    return stats
